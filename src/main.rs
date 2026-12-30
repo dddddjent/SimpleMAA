@@ -1,0 +1,639 @@
+mod config;
+mod core;
+mod depot;
+mod log;
+mod options;
+mod runner;
+mod settings;
+mod ui;
+mod update;
+
+use anyhow::{Context, Result, ensure};
+use chrono::Local;
+use config::{Config, Kind, Status, config_path, save};
+use iced::{Font, Size, Subscription, Task, Theme, clipboard, time, widget::operation, window};
+use log::Level;
+use runner::{Items, Notice, Operation, Run};
+use serde_json::Value;
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const LOGO: &[u8] = include_bytes!("../assets/simplemaa.png");
+
+fn main() -> iced::Result {
+    let pixels = image::load_from_memory(LOGO).unwrap().into_rgba8();
+    let (width, height) = pixels.dimensions();
+    iced::application(App::new, App::update, App::view)
+        .title("SimpleMAA  ·  一键长草")
+        .default_font(Font::with_name("Noto Sans CJK SC"))
+        .theme(|_: &App| {
+            Theme::custom(
+                "SimpleMAA",
+                iced::theme::Palette {
+                    background: ui::BASE,
+                    primary: ui::BLUE,
+                    text: ui::INK,
+                    ..iced::theme::Palette::DARK
+                },
+            )
+        })
+        .window(window::Settings {
+            icon: Some(window::icon::from_rgba(pixels.into_raw(), width, height).unwrap()),
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "simplemaa".into(),
+                ..Default::default()
+            },
+            size: Size::new(1160., 790.),
+            min_size: Some(Size::new(990., 610.)),
+            exit_on_close_request: false,
+            ..Default::default()
+        })
+        .centered()
+        .subscription(App::subscription)
+        .run()
+}
+
+#[derive(Clone, Debug)]
+enum Scope {
+    Queue,
+    Once,
+    FromHere,
+}
+
+#[derive(Clone, Debug)]
+enum Message {
+    SettingsPage(bool),
+    Profile(String),
+    Address(String),
+    AdbPath(String),
+    Touch(String),
+    AdbLite(bool),
+    AutoUpdate(bool),
+    CheckUpdate,
+    TestConnection,
+    ShowInventory(bool),
+    ExpandPlan(Option<usize>),
+    Plan(depot::Edit),
+    Select(usize),
+    Toggle(usize, bool),
+    All(bool),
+    Invert,
+    Add(Kind),
+    Shift(i32),
+    Duplicate,
+    Delete,
+    Undo,
+    Rename(String),
+    Stage(Option<&'static str>),
+    Param(&'static str, Value),
+    Start(Scope),
+    Stop,
+    Tick,
+    Follow(bool),
+    Clear,
+    Copy,
+    Close,
+}
+
+struct Line {
+    stamp: String,
+    level: Level,
+    body: String,
+}
+
+struct App {
+    logo: iced::widget::image::Handle,
+    config: Config,
+    settings: settings::Panel,
+    depot: depot::Panel,
+    items: Arc<Items>,
+    deleted: Option<(usize, config::Task)>,
+    logs: VecDeque<Line>,
+    follow: bool,
+    started: Instant,
+    run: Option<Run>,
+    closing: bool,
+}
+
+impl App {
+    fn new() -> Self {
+        let config =
+            Config::load(&config_path()).expect("读取 ~/.config/simplemaa/config.json 失败");
+        let mut app = Self::with_config(config, Items::new());
+        app.reload_inventory();
+        if let Err(e) = app.load_runtime() {
+            app.settings.open = true;
+            app.push(Level::Error, format!("加载 MaaCore 目录失败 · {e:#}"));
+        } else if app.config.settings.auto_update {
+            app.check_update();
+        }
+        app
+    }
+
+    fn with_config(config: Config, items: Items) -> Self {
+        let mut app = Self {
+            logo: iced::widget::image::Handle::from_bytes(LOGO),
+            config,
+            settings: settings::Panel::default(),
+            depot: depot::Panel::default(),
+            items: Arc::new(items),
+            deleted: None,
+            logs: VecDeque::new(),
+            follow: true,
+            started: Instant::now(),
+            run: None,
+            closing: false,
+        };
+        app.push(
+            Level::Info,
+            format!(
+                "已载入 {} 项任务，勾选 {} 项",
+                app.config.task_count(),
+                app.count()
+            ),
+        );
+        app.push(
+            Level::Detail,
+            format!(
+                "{}  ·  {}",
+                config::Method(&app.config.settings.profile),
+                app.config.address
+            ),
+        );
+        app.push(
+            Level::Detail,
+            format!("启动任务时加载 MaaCore 和 WebGPU {}", app.config.gpu),
+        );
+        app
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let close = window::close_requests().map(|_| Message::Close);
+        if self.run.is_some() || self.settings.job.is_some() {
+            Subscription::batch([
+                close,
+                time::every(Duration::from_millis(100)).map(|_| Message::Tick),
+            ])
+        } else {
+            close
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.config.enabled_tasks().count()
+    }
+    fn push(&mut self, level: Level, body: impl Into<String>) {
+        if self.logs.len() == 1000 {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(Line {
+            stamp: Local::now().format("%H:%M:%S").to_string(),
+            level,
+            body: body.into(),
+        });
+    }
+
+    fn run_config(&self, scope: Scope) -> Config {
+        let mut config = self.config.clone();
+        for (i, t) in config.tasks.iter_mut().enumerate() {
+            t.enabled = t.kind != Kind::Spacer
+                && match scope {
+                    Scope::Queue => t.enabled,
+                    Scope::Once => i == self.config.selected,
+                    Scope::FromHere => i >= self.config.selected && t.enabled,
+                };
+        }
+        config
+    }
+
+    fn launch(&mut self, scope: Scope) -> Result<()> {
+        let config = self.run_config(scope);
+        let n = config.enabled_tasks().count();
+        ensure!(n > 0, "所选范围内没有勾选的任务");
+        for (i, task) in config.enabled_tasks() {
+            task.validate()
+                .with_context(|| format!("第 {} 行 · {}", i + 1, task.title()))?;
+            let p = &task.params;
+            let check = |id: &Value| -> Result<()> {
+                ensure!(
+                    self.items.contains_key(id.as_str().unwrap()),
+                    "第 {} 行 · 请重新选择物品",
+                    i + 1
+                );
+                Ok(())
+            };
+            match task.kind {
+                Kind::Fight if p["drop_id"] != "" => check(&p["drop_id"])?,
+                Kind::DepotMaintain => {
+                    for plan in p["plans"].as_array().unwrap() {
+                        check(&plan["id"])?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        save(&config_path(), &self.config)?;
+        for task in &mut self.config.tasks {
+            task.status = Status::Idle;
+        }
+        self.push(Level::Info, format!("开始执行 {n} 项任务，正在加载核心…"));
+        self.started = Instant::now();
+        self.run = Some(Run::begin(config, self.items.clone(), Operation::Queue));
+        Ok(())
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some(run) = &self.run else {
+            return false;
+        };
+        let finished = run.worker.is_finished();
+        let messages: Vec<_> = run.messages.try_iter().collect();
+        let changed = finished || !messages.is_empty();
+        for msg in messages {
+            match msg {
+                Notice::Status(i, status) => self.config.tasks[i].status = status,
+                Notice::Log(l, s) => self.push(l, s),
+                Notice::DepotUpdated => self.reload_inventory(),
+                Notice::Preview(img) => {
+                    let (w, h) = img.dimensions();
+                    self.settings.preview =
+                        Some(iced::widget::image::Handle::from_rgba(w, h, img.into_raw()));
+                }
+            }
+        }
+        if finished {
+            let run = self.run.take().unwrap();
+            let stopped = run.stopping();
+            match run.worker.join() {
+                Err(_) => {
+                    for task in &mut self.config.tasks {
+                        if task.status == Status::Running {
+                            task.status = Status::Failed;
+                        }
+                    }
+                    self.push(Level::Error, "执行线程异常退出");
+                }
+                Ok(Err(e)) => self.push(Level::Error, format!("{e:#}")),
+                Ok(Ok(_)) if stopped => self.push(Level::Warn, "操作已停止"),
+                Ok(Ok(_)) if run.operation == Operation::Screenshot => {
+                    self.push(Level::Good, "连接测试完成")
+                }
+                Ok(Ok(0)) => self.push(Level::Good, "任务队列执行完毕"),
+                Ok(Ok(n)) => self.push(Level::Warn, format!("队列结束，有 {n} 项执行失败")),
+            }
+        }
+        changed
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        use Message::*;
+        match message {
+            Close => {
+                if let Some(run) = &self.run {
+                    run.stop();
+                    self.closing = true;
+                    self.push(Level::Warn, "正在停止任务并退出…");
+                } else {
+                    return iced::exit();
+                }
+            }
+            Tick => {
+                let changed = self.poll() | self.poll_update();
+                if self.closing && self.run.is_none() {
+                    return iced::exit();
+                }
+                if !changed {
+                    return Task::none();
+                }
+            }
+            Copy => {
+                return clipboard::write(
+                    self.logs
+                        .iter()
+                        .map(|l| format!("{}  {}", l.stamp, l.body))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            Clear => self.logs.clear(),
+            Follow(on) => self.follow = on,
+            SettingsPage(open) => {
+                self.settings.open = open;
+                return Task::none();
+            }
+            ShowInventory(show) => {
+                self.depot.show_all = show;
+                return operation::snap_to("options", operation::RelativeOffset::START);
+            }
+            ExpandPlan(index) => {
+                self.depot.expanded = index;
+                return Task::none();
+            }
+            CheckUpdate => self.check_update(),
+            AutoUpdate(on) => {
+                self.config.settings.auto_update = on;
+                self.save_config();
+            }
+            Stop => {
+                if let Some(run) = &self.run {
+                    run.stop();
+                    self.push(Level::Warn, "正在停止，等待 MaaCore 退出当前操作…");
+                }
+            }
+            Select(i) => {
+                self.config.selected = i;
+                self.depot.expanded = None;
+                self.depot.show_all = false;
+                self.save_config();
+                return operation::snap_to("options", operation::RelativeOffset::START);
+            }
+            _ if self.run.is_some() => return Task::none(),
+            Start(_) | TestConnection if self.settings.installed.is_none() => {
+                self.push(Level::Warn, "请先在设置中安装 MaaCore");
+            }
+            TestConnection => {
+                self.settings.preview = None;
+                self.push(Level::Info, "正在测试连接并获取截图…");
+                self.started = Instant::now();
+                self.run = Some(Run::begin(
+                    self.config.clone(),
+                    self.items.clone(),
+                    Operation::Screenshot,
+                ));
+            }
+            Start(scope) => {
+                if let Err(e) = self.launch(scope) {
+                    self.push(Level::Error, format!("{e:#}"))
+                }
+            }
+            edit => {
+                self.edit(edit);
+                self.save_config();
+                return Task::none();
+            }
+        }
+        if self.follow {
+            operation::snap_to_end("log")
+        } else {
+            Task::none()
+        }
+    }
+
+    fn save_config(&mut self) {
+        if let Err(e) = save(&config_path(), &self.config) {
+            self.push(Level::Error, format!("配置保存失败  {e:#}"));
+        }
+    }
+
+    fn edit(&mut self, edit: Message) {
+        use Message::*;
+        let tasks = &mut self.config.tasks;
+        let i = self.config.selected;
+        if matches!(
+            edit,
+            Profile(_) | Address(_) | AdbPath(_) | Touch(_) | AdbLite(_)
+        ) {
+            self.settings.preview = None;
+        }
+        if matches!(edit, Add(_) | Duplicate | Delete | Undo) {
+            self.depot.expanded = None;
+            self.depot.show_all = false;
+        }
+        match edit {
+            Plan(change) => {
+                self.depot.edit(&mut tasks[i].params, change);
+                tasks[i].status = Status::Idle;
+            }
+            Profile(v) => self.config.settings.profile = v,
+            Address(v) => self.config.address = v,
+            AdbPath(v) => self.config.adb = v,
+            Touch(v) => self.config.settings.touch = v,
+            AdbLite(v) => self.config.settings.adb_lite = v,
+            Toggle(i, v) => {
+                tasks[i].enabled = tasks[i].kind != Kind::Spacer && v;
+                tasks[i].status = Status::Idle;
+            }
+            All(v) => tasks.iter_mut().for_each(|t| {
+                t.enabled = t.kind != Kind::Spacer && v;
+                t.status = Status::Idle;
+            }),
+            Invert => tasks.iter_mut().for_each(|t| {
+                t.enabled = t.kind != Kind::Spacer && !t.enabled;
+                t.status = Status::Idle;
+            }),
+            Rename(name) => tasks[i].name = name,
+            Stage(stage) => {
+                let task = &mut tasks[i];
+                task.params["custom_stage"] = Value::Bool(stage.is_none());
+                task.params["stage"] = Value::from(stage.unwrap_or_default());
+                task.status = Status::Idle;
+            }
+            Param(key, value) => {
+                if key == "drop_id" && value == "" {
+                    tasks[i].params["drop_count"] = serde_json::json!(0);
+                }
+                tasks[i].params[key] = value;
+                tasks[i].status = Status::Idle;
+            }
+            Add(kind) => {
+                if kind == Kind::StartUp
+                    && self
+                        .deleted
+                        .as_ref()
+                        .is_some_and(|(_, t)| t.kind == Kind::StartUp)
+                {
+                    self.deleted = None;
+                }
+                let index = (i + 1).min(tasks.len());
+                tasks.insert(index, config::Task::new(kind));
+                self.config.selected = index;
+            }
+            Shift(step) => {
+                let j = i.saturating_add_signed(step as isize);
+                if j < tasks.len() {
+                    tasks.swap(i, j);
+                    self.config.selected = j;
+                }
+            }
+            Duplicate => {
+                let mut copy = tasks[i].clone();
+                copy.status = Status::Idle;
+                if copy.kind != Kind::Spacer {
+                    copy.name = format!("{} 副本", copy.title());
+                }
+                copy.enabled = false;
+                tasks.insert(i + 1, copy);
+                self.config.selected += 1;
+            }
+            Delete => {
+                self.deleted = Some((i, tasks.remove(i)));
+                self.config.selected = i.min(tasks.len().saturating_sub(1));
+            }
+            Undo => {
+                if let Some((index, task)) = self.deleted.take() {
+                    self.config.selected = index.min(tasks.len());
+                    tasks.insert(self.config.selected, task);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Message::*;
+    use serde_json::json;
+
+    #[test]
+    fn queue_scopes_and_edits() {
+        let mut app = App::with_config(Config::default(), Items::new());
+        assert_eq!(app.config.tasks.len(), 17);
+        assert_eq!(app.count(), 12);
+        for index in 0..app.config.tasks.len() {
+            app.config.selected = index;
+            let _ = app.view();
+            app.config.tasks[index].validate().unwrap();
+        }
+        app.config.selected = 4;
+        let enabled = |cfg: Config| {
+            cfg.tasks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| t.enabled.then_some(i))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(enabled(app.run_config(Scope::Once)), [4]);
+        assert_eq!(
+            enabled(app.run_config(Scope::FromHere)),
+            [6, 7, 8, 9, 10, 12, 13, 14, 15]
+        );
+        assert!(!app.config.tasks[4].enabled);
+        app.edit(Duplicate);
+        app.edit(Param("stage", json!("1-7")));
+        app.edit(Shift(-1));
+        assert_eq!(app.config.tasks[4].params["stage"], "1-7");
+        assert_eq!(app.config.tasks[5].params["stage"], "PR-D-2");
+        app.edit(Delete);
+        app.edit(Undo);
+        assert_eq!(app.config.tasks[4].params["stage"], "1-7");
+        app.edit(Invert);
+        assert_eq!(app.count(), 3);
+    }
+
+    #[test]
+    fn spacer_cannot_run() {
+        let mut app = App::with_config(Config::default(), Items::new());
+        app.config.selected = 2;
+        assert_eq!(app.config.task_count(), 14);
+        app.edit(All(true));
+        assert_eq!(app.count(), 14);
+        assert_eq!(app.run_config(Scope::Once).enabled_tasks().count(), 0);
+        app.edit(Invert);
+        assert_eq!(app.count(), 0);
+        app.edit(Duplicate);
+        app.edit(Shift(-1));
+        assert_eq!(app.config.tasks[2].kind, Kind::Spacer);
+        assert_eq!(app.config.task_count(), 14);
+        let rooms = app.config.tasks[1].native_params()["facility"].clone();
+        for room in ["AssistantChange", "Recycle"] {
+            assert!(rooms.as_array().unwrap().contains(&json!(room)));
+        }
+    }
+
+    #[test]
+    fn settings_and_depot_edits() {
+        let mut app = App::with_config(Config::default(), Items::new());
+        let _ = app.update(SettingsPage(true));
+        app.edit(Profile("Waydroid".into()));
+        app.edit(Address("emulator-5554".into()));
+        app.edit(Touch("maatouch".into()));
+        app.edit(AdbLite(false));
+        let _ = app.view();
+        assert_eq!(app.run_config(Scope::Queue).settings.touch, "maatouch");
+        let _ = app.update(SettingsPage(false));
+        app.config.selected = 7;
+        app.edit(Plan(depot::Edit::Add));
+        app.edit(Plan(depot::Edit::Set(18, "id", json!("3303"))));
+        app.edit(Plan(depot::Edit::Move(18, 17)));
+        assert_eq!(app.config.tasks[7].params["plans"][17]["id"], "3303");
+        let _ = app.view();
+        app.edit(Plan(depot::Edit::Remove(17)));
+        assert_eq!(app.config.tasks[7].params["plans"][17]["id"], "4001");
+    }
+
+    #[test]
+    fn preset_and_custom_stages() {
+        let mut app = App::with_config(Config::default(), Items::new());
+        app.config.selected = 3;
+        for (code, label) in config::STAGES {
+            app.edit(Stage(Some(code)));
+            let task = &app.config.tasks[3];
+            assert_eq!(config::stage_label(code), label);
+            assert!(!label.contains("Annihilation"));
+            assert_eq!(task.native_params()["stage"], code);
+            assert!(task.native_params().get("custom_stage").is_none());
+            let _ = app.view();
+        }
+        app.edit(Stage(None));
+        assert!(app.config.tasks[3].validate().is_err());
+        app.edit(Param("stage", json!("11-7")));
+        assert_eq!(app.config.tasks[3].native_params()["stage"], "11-7");
+        assert_eq!(app.config.tasks[3].params["custom_stage"], true);
+    }
+
+    #[test]
+    fn shop_filters_match_chinese_game_names() {
+        let params = config::Task::new(Kind::Mall).native_params();
+        assert_eq!(params["buy_first"], json!(["招聘许可"]));
+        let excluded = |name: &str| {
+            params["blacklist"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|word| name.contains(word.as_str().unwrap()))
+        };
+        for name in [
+            "碳",
+            "碳素",
+            "家具零件",
+            "加急许可",
+            "讯使",
+            "嘉维尔",
+            "坚雷",
+        ] {
+            assert!(excluded(name));
+        }
+        for name in ["招聘许可", "固源岩", "异铁", "糖"] {
+            assert!(!excluded(name));
+        }
+    }
+
+    #[test]
+    fn params_and_persistence() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("simplemaa-{}.json", std::process::id()));
+        let mut cfg = Config::load(&path)?;
+        let p = &mut cfg.tasks[9].params;
+        p["drop_id"] = json!("4001");
+        assert!(cfg.tasks[9].validate().is_err());
+        cfg.tasks[9].params["drop_count"] = json!(1000);
+        cfg.tasks[9].status = Status::Completed;
+        cfg.settings.auto_update = false;
+        save(&path, &cfg)?;
+        let saved = Config::load(&path)?;
+        assert_eq!(saved.tasks[9].status, Status::Idle);
+        assert!(!saved.settings.auto_update);
+        std::fs::remove_file(path)?;
+        let fight = saved.tasks[9].native_params();
+        assert_eq!(fight["drops"], json!({"4001":1000}));
+        assert_eq!(fight["times"], i32::MAX);
+        assert_eq!(fight["stone"], 0);
+        assert_eq!(saved.tasks[7].params["plans"].as_array().unwrap().len(), 18);
+        assert_eq!(saved.tasks[12].native_params()["select"], json!([4]));
+        Ok(())
+    }
+}

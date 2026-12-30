@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SimpleMAA
+Comment=明日方舟一键长草
+Exec=simplemaa
+Icon=simplemaa
+StartupWMClass=simplemaa
+Terminal=false
+Categories=Utility;

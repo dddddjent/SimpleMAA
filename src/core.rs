@@ -1,0 +1,272 @@
+use crate::config::{Config, RUNTIME, data_dir};
+use anyhow::{Context, Result, anyhow, ensure};
+use libloading::Library;
+use serde_json::Value;
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    fs,
+    path::Path,
+    sync::{
+        OnceLock,
+        mpsc::{self, Receiver, Sender},
+    },
+};
+
+// include/AsstCaller.h (MAA v6.23.5, Linux). The library and GPU sessions live
+// until process exit. Only the worker owns a handle and calls through this API.
+type Handle = *mut c_void;
+type Str = *const c_char;
+type Callback = unsafe extern "C" fn(i32, Str, *mut c_void);
+type Action = unsafe extern "C" fn(Handle) -> u8;
+type Event = (i32, String);
+struct Api {
+    _lib: Library,
+    create: unsafe extern "C" fn(Callback, *mut c_void) -> Handle,
+    destroy: unsafe extern "C" fn(Handle),
+    option: unsafe extern "C" fn(Handle, i32, Str) -> u8,
+    connect: unsafe extern "C" fn(Handle, Str, Str, Str, u8) -> i32,
+    screencap: unsafe extern "C" fn(Handle, u8) -> i32,
+    image: unsafe extern "C" fn(Handle, *mut c_void, u64) -> u64,
+    append: unsafe extern "C" fn(Handle, Str, Str) -> i32,
+    start: Action,
+    stop: Action,
+    running: Action,
+    version: String,
+}
+
+static API: OnceLock<Result<Api, String>> = OnceLock::new();
+
+impl Api {
+    fn load(gpu: u32) -> Result<Self> {
+        let dir = data_dir();
+        fs::create_dir_all(&dir)?;
+        let user = CString::new(dir.as_os_str().as_encoded_bytes())?;
+        let root = CString::new(RUNTIME)?;
+        let device = CString::new(format!("webgpu:{gpu}"))?;
+        let path = Path::new(RUNTIME).join("libMaaCore.so");
+        // SAFETY: all symbol types follow AsstCaller.h and strings are alive for
+        // the duration of each call. No other thread initializes global options.
+        unsafe {
+            let lib =
+                Library::new(&path).with_context(|| format!("加载 {} 失败", path.display()))?;
+            let set_dir = lib.get::<unsafe extern "C" fn(Str) -> u8>(b"AsstSetUserDir")?;
+            let set_static =
+                lib.get::<unsafe extern "C" fn(i32, Str) -> u8>(b"AsstSetStaticOption")?;
+            let load = lib.get::<unsafe extern "C" fn(Str) -> u8>(b"AsstLoadResource")?;
+            let version = lib.get::<unsafe extern "C" fn() -> Str>(b"AsstGetVersion")?;
+            ensure!(set_dir(user.as_ptr()) != 0, "无法设置 MaaCore 数据目录");
+            ensure!(set_static(2, device.as_ptr()) != 0, "无法启用 WebGPU {gpu}");
+            ensure!(
+                load(root.as_ptr()) != 0,
+                "MaaCore 资源加载失败，请检查 runtime/resource"
+            );
+            // v6.23.5 can return success after reverting a failed GPU session
+            // to CPU. It reports the actual inference backends only in asst.log.
+            let log = fs::read_to_string(dir.join("debug/asst.log"))?;
+            let pid = format!("[Px{}]", std::process::id());
+            let init = log
+                .rsplit_once(&format!("set_static_option | key 2 value webgpu:{gpu}"))
+                .context("未找到 MaaCore 本次推理初始化日志")?
+                .1;
+            let lines = init.lines().filter(|l| l.contains(&pid));
+            ensure!(
+                lines
+                    .clone()
+                    .any(|l| l.contains("WebGPU execution provider enabled"))
+                    && lines
+                        .clone()
+                        .filter(|l| l.contains("FastDeploy WebGPU mode"))
+                        .count()
+                        >= 2
+                    && !lines
+                        .clone()
+                        .any(|l| l.to_ascii_lowercase().contains("falling back to cpu")),
+                "GPU 推理初始化未通过，已停止。详见 {}/debug/asst.log",
+                dir.display()
+            );
+            Ok(Self {
+                create: *lib.get(b"AsstCreateEx")?,
+                destroy: *lib.get(b"AsstDestroy")?,
+                option: *lib.get(b"AsstSetInstanceOption")?,
+                connect: *lib.get(b"AsstAsyncConnect")?,
+                screencap: *lib.get(b"AsstAsyncScreencap")?,
+                image: *lib.get(b"AsstGetImage")?,
+                append: *lib.get(b"AsstAppendTask")?,
+                start: *lib.get(b"AsstStart")?,
+                stop: *lib.get(b"AsstStop")?,
+                running: *lib.get(b"AsstRunning")?,
+                version: CStr::from_ptr(version()).to_str()?.to_owned(),
+                _lib: lib,
+            })
+        }
+    }
+}
+
+unsafe extern "C" fn callback(id: i32, json: Str, arg: *mut c_void) {
+    // The sender stays boxed until AsstDestroy has joined all callback threads.
+    let tx = unsafe { &*arg.cast::<Sender<Event>>() };
+    let data = unsafe { CStr::from_ptr(json) }
+        .to_string_lossy()
+        .into_owned();
+    let _ = tx.send((id, data));
+}
+
+pub struct Core {
+    api: &'static Api,
+    handle: Handle,
+    _tx: Box<Sender<Event>>,
+    pub events: Receiver<Event>,
+}
+
+impl Core {
+    pub fn new(gpu: u32) -> Result<Self> {
+        let api = API
+            .get_or_init(|| Api::load(gpu).map_err(|e| format!("{e:#}")))
+            .as_ref()
+            .map_err(|e| anyhow!("{e}"))?;
+        let (tx, events) = mpsc::channel();
+        let tx = Box::new(tx);
+        let arg = std::ptr::from_ref(&*tx).cast_mut().cast();
+        let handle = unsafe { (api.create)(callback, arg) };
+        ensure!(!handle.is_null(), "创建 MaaCore 实例失败");
+        Ok(Self {
+            api,
+            handle,
+            _tx: tx,
+            events,
+        })
+    }
+    pub fn version(&self) -> &str {
+        &self.api.version
+    }
+
+    pub fn connect(&self, config: &Config) -> Result<()> {
+        let settings = &config.settings;
+        ensure!(
+            settings.touch != "MaaFwAdb"
+                || Path::new(RUNTIME).join("libMaaControlUnit.so").is_file(),
+            "当前 Linux 包缺少 MaaFw ADB 所需的 libMaaControlUnit.so，请另选触控方式"
+        );
+        let touch = CString::new(settings.touch.as_str())?;
+        let lite = if settings.adb_lite { c"1" } else { c"0" };
+        for (key, value) in [(2, touch.as_c_str()), (4, lite), (5, c"0")] {
+            ensure!(
+                unsafe { (self.api.option)(self.handle, key, value.as_ptr()) } != 0,
+                "设置 MaaCore 选项 {key} 失败"
+            );
+        }
+        // MaaCore substitutes both fields into its ADB command templates.
+        ensure!(
+            Path::new(&config.adb).is_file()
+                && config
+                    .adb
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-+".contains(&b)),
+            "请填写有效的 ADB 文件路径，路径不可含空格或特殊符号"
+        );
+        ensure!(
+            !config.address.is_empty()
+                && !config.address.starts_with('-')
+                && config
+                    .address
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".:_-[]".contains(&b)),
+            "请填写设备地址或 ADB 序列号"
+        );
+        let adb = CString::new(config.adb.as_str())?;
+        let address = CString::new(config.address.as_str())?;
+        let profile = CString::new(settings.profile.as_str())?;
+        let call = unsafe {
+            (self.api.connect)(
+                self.handle,
+                adb.as_ptr(),
+                address.as_ptr(),
+                profile.as_ptr(),
+                0,
+            )
+        };
+        ensure!(call > 0, "无法开始 ADB 连接");
+        Ok(())
+    }
+    pub fn request_screenshot(&self) -> Result<()> {
+        ensure!(
+            unsafe { (self.api.screencap)(self.handle, 0) } > 0,
+            "MaaCore 未能开始截图"
+        );
+        Ok(())
+    }
+    pub fn screenshot(&self) -> Result<image::RgbaImage> {
+        // AsstGetImage returns a PNG of the Core preview, or NullSize on error.
+        let mut bytes = vec![0u8; 16 * 1024 * 1024];
+        let len =
+            unsafe { (self.api.image)(self.handle, bytes.as_mut_ptr().cast(), bytes.len() as u64) };
+        ensure!(
+            (1..=bytes.len() as u64).contains(&len),
+            "未能读取 MaaCore 截图"
+        );
+        Ok(image::load_from_memory(&bytes[..len as usize])?.into_rgba8())
+    }
+    pub fn append(&self, kind: &str, params: &Value) -> Result<()> {
+        let name = CString::new(kind)?;
+        let data = CString::new(params.to_string())?;
+        let id = unsafe { (self.api.append)(self.handle, name.as_ptr(), data.as_ptr()) };
+        ensure!(id > 0, "MaaCore 拒绝了 {kind} 的参数，请检查关卡或任务配置");
+        Ok(())
+    }
+    pub fn start(&self) -> Result<()> {
+        ensure!(
+            unsafe { (self.api.start)(self.handle) } != 0,
+            "MaaCore 启动失败"
+        );
+        Ok(())
+    }
+    pub fn running(&self) -> bool {
+        unsafe { (self.api.running)(self.handle) != 0 }
+    }
+    pub fn stop(&self) -> Result<()> {
+        ensure!(
+            unsafe { (self.api.stop)(self.handle) } != 0,
+            "MaaCore 停止失败"
+        );
+        Ok(())
+    }
+}
+impl Drop for Core {
+    fn drop(&mut self) {
+        unsafe { (self.api.destroy)(self.handle) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Kind::*;
+    use serde_json::json;
+    #[test]
+    #[ignore = "loads the official runtime and prewarms GPU models without connecting"]
+    fn offline_queue() -> Result<()> {
+        let core = Core::new(0)?;
+        println!("MaaCore {}", core.version());
+        for task in Config::default().tasks {
+            match task.kind {
+                Spacer => continue,
+                DepotMaintain => {
+                    core.append("Depot", &json!({}))?;
+                    for plan in task.params["plans"].as_array().unwrap() {
+                        let fight = crate::runner::target_fight(plan, 0, false).unwrap();
+                        core.append("Fight", &fight)?;
+                    }
+                }
+                UserDataUpdate => core.append("OperBox", &json!({}))?,
+                OperProgress => core.append(
+                    "OperProgress",
+                    &json!({"plans":[{"name":"芬","skill_level":2}]}),
+                )?,
+                _ => core.append(&format!("{:?}", task.kind), &task.native_params())?,
+            }
+        }
+        core.stop()?;
+        assert!(!core.running());
+        Ok(())
+    }
+}

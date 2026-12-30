@@ -1,0 +1,443 @@
+use crate::config::{Kind, ROOMS};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Good,
+    Warn,
+    Error,
+    Detail,
+}
+
+use Level::*;
+type Line = (Level, String);
+
+fn list(values: &Value) -> String {
+    values
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+fn task_name(chain: &str) -> &str {
+    match chain {
+        "Depot" => "仓库识别",
+        "OperBox" => "干员识别",
+        _ => match serde_json::from_value::<Kind>(Value::from(chain)) {
+            Ok(kind) => kind.label(),
+            Err(_) => chain,
+        },
+    }
+}
+
+fn capture_name(method: &str) -> &str {
+    match method {
+        "RawByNc" => "原图直传（RawByNc）",
+        "RawWithGzip" => "Gzip 压缩",
+        "Encode" => "PNG 编码",
+        other => other,
+    }
+}
+
+fn connection(what: &str, d: &Value) -> Option<Line> {
+    Some(match what {
+        "Connected" => (Good, format!("已连接 {}", d["address"].as_str()?)),
+        "ConnectFailed" => (Error, "ADB 连接失败".into()),
+        "Reconnecting" => (Warn, "连接中断，正在重连".into()),
+        "Reconnected" => (Good, "已重新连接".into()),
+        "Disconnect" => (Error, "设备已断开".into()),
+        "ResolutionGot" => (
+            Detail,
+            format!("画面分辨率 {} × {}", d["width"], d["height"]),
+        ),
+        "ResolutionChanged" => (Error, "画面分辨率已改变，请重新连接".into()),
+        "ResolutionError" => (Error, "无法获取画面分辨率".into()),
+        "UnsupportedResolution" => (
+            Error,
+            format!("不支持的分辨率 {} × {}", d["width"], d["height"]),
+        ),
+        "TouchModeNotAvailable" => (Error, "触控模式不可用".into()),
+        "ScreencapFailed" => (Error, "设备截图失败".into()),
+        "FastestWayToScreencap" => {
+            let selected = d["method"].as_str()?;
+            let mut lines = vec![format!("已选{} · {} ms", capture_name(selected), d["cost"])];
+            for item in d["alternatives"].as_array().into_iter().flatten() {
+                let method = item["method"].as_str()?;
+                if method == selected {
+                    continue;
+                }
+                let cost = match item["cost"].as_str() {
+                    Some("???") => "不可用".into(),
+                    Some(n) => format!("{n} ms"),
+                    None => format!("{} ms", item["cost"]),
+                };
+                lines.push(format!("{} · {cost}", capture_name(method)));
+            }
+            (Detail, lines.join("\n"))
+        }
+        _ => return None,
+    })
+}
+
+fn drops(d: &Value) -> String {
+    let mut lines = vec![format!(
+        "{} 累计掉落",
+        d["stage"]["stageCode"].as_str().unwrap_or_default()
+    )];
+    let mut stats: Vec<_> = d["stats"].as_array().into_iter().flatten().collect();
+    stats.sort_by_key(|item| std::cmp::Reverse(item["addQuantity"].as_u64()));
+    if stats.is_empty() {
+        lines.push("无掉落".into());
+    }
+    for item in stats {
+        let name = match item["itemName"].as_str() {
+            Some("furni") => "家具",
+            Some(name) => name,
+            None => "未知物品",
+        };
+        let mut line = format!("{name} × {}", item["quantity"]);
+        if let Some(add) = item["addQuantity"].as_u64().filter(|n| *n > 0) {
+            line.push_str(&format!("  (+{add})"));
+        }
+        lines.push(line);
+    }
+    if let Some(n) = d["cur_times"].as_u64().filter(|n| *n > 0) {
+        lines.push(format!("本次作战 {n} 次"));
+    }
+    if let Some([done, max]) = d["annihilation_weekly_process"]
+        .as_array()
+        .map(Vec::as_slice)
+    {
+        lines.push(format!("本周剿灭 {done} / {max}"));
+    }
+    lines.join("\n")
+}
+
+fn extra(what: &str, d: &Value) -> Option<Line> {
+    Some(match what {
+        "SanityBeforeStage" => (
+            Detail,
+            format!(
+                "当前理智 {} / {}",
+                d["current_sanity"].as_u64()?,
+                d["max_sanity"].as_u64()?
+            ),
+        ),
+        "FightTimes" if d["finished"] == true => (Info, "已达到作战次数上限".into()),
+        "FightTimes" => (
+            Detail,
+            format!(
+                "已完成 {} 次 · 计划连战 {} 次 · 预计消耗 {} 理智",
+                d["times_finished"],
+                d["series"].as_u64()?,
+                d["sanity_cost"]
+            ),
+        ),
+        "StageDrops" => (Good, drops(d)),
+        "UseMedicine" => (
+            Info,
+            format!(
+                "使用{}理智药 × {}",
+                if d["is_expiring"] == true {
+                    "临期"
+                } else {
+                    ""
+                },
+                d["count"]
+            ),
+        ),
+        "AnnihilationEntryNotFound" => (Warn, "终端待办中未找到剿灭入口，可能本周已完成".into()),
+        "StageQueueUnableToAgent" => (Warn, format!("{} 无法代理作战", d["stage_code"].as_str()?)),
+        "RecruitTagsDetected" => (Detail, format!("识别标签  {}", list(&d["tags"]))),
+        "RecruitSpecialTag" => (Warn, format!("发现稀有标签  {}", d["tag"].as_str()?)),
+        "RecruitPreservedTag" => (Warn, format!("保留标签  {}", d["tag"].as_str()?)),
+        "RecruitTagsSelected" => {
+            let tags = list(&d["tags"]);
+            (
+                Info,
+                if tags.is_empty() {
+                    "未选择标签".into()
+                } else {
+                    format!("选中标签  {tags}")
+                },
+            )
+        }
+        "RecruitTagsRefreshed" => (
+            Detail,
+            format!("已刷新标签 {} / {}", d["count"], d["refresh_limit"]),
+        ),
+        "RecruitResult" => {
+            let level = d["level"].as_u64()?;
+            let mut message = format!("最佳组合保底 {level} 星");
+            if level >= 4 {
+                let tags = list(&d["result"][0]["tags"]);
+                message.push_str(&format!("  {tags}"));
+            }
+            (if level >= 5 { Warn } else { Info }, message)
+        }
+        "RecruitNoPermit" => (Warn, "招聘许可不足".into()),
+        "RecruitPermitReserved" => (Info, format!("保留剩余 {} 张招聘许可", d["current"])),
+        "RecruitPermitCountRecognitionFailed" => (Warn, "未识别到招聘许可数量，跳过此栏".into()),
+        "EnterFacility" => {
+            let key = d["facility"].as_str()?;
+            let room = ROOMS.iter().find(|r| r.0 == key).map_or(key, |r| r.1);
+            (Info, format!("进入 {room} {:02}", d["index"].as_i64()? + 1))
+        }
+        "NotEnoughStaff" => (Warn, "可用干员不足".into()),
+        "ProductIncorrect" => (Warn, "当前产物与计划不符".into()),
+        "ProductUnknown" => (Warn, "未识别到设施产物".into()),
+        "ProductChanged" => (Info, "已切换产物".into()),
+        "ProductChangeFail" => (Error, "切换产物失败".into()),
+        "InfrastTrainingIdle" => (Detail, "训练室空闲".into()),
+        "InfrastTrainingCompleted" => (
+            Good,
+            format!(
+                "{} · {} 专精完成",
+                d["operator"].as_str()?,
+                d["skill"].as_str()?
+            ),
+        ),
+        "InfrastTrainingTimeLeft" => (
+            Info,
+            format!(
+                "{} · {} 专精剩余 {}",
+                d["operator"].as_str()?,
+                d["skill"].as_str()?,
+                d["time"].as_str()?
+            ),
+        ),
+        "CreditFullOnlyBuyDiscount" => (Warn, "信用已满，仍只购买打折商品".into()),
+        "DepotInfo" if d["done"] == true => {
+            let data = serde_json::from_str::<Value>(d["data"].as_str()?).ok()?;
+            (
+                Info,
+                format!("识别到 {} 种库存物品", data.as_object()?.len()),
+            )
+        }
+        "OperBoxInfo" if d["done"] == true => (
+            Info,
+            format!("识别到 {} 名干员", d["own_opers"].as_array()?.len()),
+        ),
+        "OperProgressDetail" => {
+            let name = d["name"].as_str()?;
+            match d["result"].as_str()? {
+                "Success" if d["elite"].is_number() => {
+                    (Good, format!("{name} 已达到精英 {}", d["elite"]))
+                }
+                "Success" if d["skill_level"].is_number() => {
+                    (Good, format!("{name} 技能已达到 {} 级", d["skill_level"]))
+                }
+                "Success" => (
+                    Good,
+                    format!("{name} 已达到专精目标 {}", d["skill_mastery"]),
+                ),
+                "Skipped" => (
+                    Warn,
+                    format!("已跳过 {name} · {}", d["result_detail"].as_str()?),
+                ),
+                _ => (
+                    Error,
+                    format!("{name} 培养失败 · {}", d["result_detail"].as_str()?),
+                ),
+            }
+        }
+        "OperProgressSummary" => (
+            if d["failed"] == 0 { Info } else { Warn },
+            format!(
+                "培养成功 {} 项 · 失败 {} 项 · 跳过 {} 项",
+                d["success"], d["failed"], d["skipped"]
+            ),
+        ),
+        _ => return None,
+    })
+}
+
+// Only surface meaningful milestones from the large volume of recognition
+// and touch callbacks. MaaCore retains the individual steps in asst.log.
+fn process(id: i32, d: &Value) -> Option<Line> {
+    let task = d["task"].as_str()?.rsplit('@').next()?;
+    let (level, text) = match (id, task) {
+        (20001, "StartButton2" | "AnnihilationConfirm") => (Info, "开始作战"),
+        (20001, "StoneConfirm") => (Warn, "使用源石恢复理智"),
+        (20001, "AbandonAction" | "FightMissionFailedAndStop") => (Error, "代理作战失败"),
+        (20001, "OfflineConfirm" | "OfflineConfirmAfterBattle") => (Error, "游戏已掉线"),
+        (20002, "CloseStonePageExceeded") => (Info, "理智不足，结束作战"),
+        (20002, "RecruitConfirm") => (Good, "已确认招募"),
+        (20002, "RecruitNowConfirm") => (Info, "已使用加急许可"),
+        (20002, "UnlockClues") => (Good, "已开启线索交流"),
+        (20002, "SendClues") => (Detail, "已传递线索"),
+        (20002, "VisitLimited" | "VisitNextBlack") => (Good, "访问好友完成"),
+        (20002, "CollectCredit") => (Info, "领取信用"),
+        (20002, "ReceiveAward") => (Info, "领取任务奖励"),
+        _ => return None,
+    };
+    Some((level, text.into()))
+}
+
+// The result screen can be detected multiple times after a single BuyIt.
+#[derive(Default)]
+pub struct Shopping {
+    pending: bool,
+    count: usize,
+}
+impl Shopping {
+    pub fn event(&mut self, id: i32, v: &Value) -> Option<Line> {
+        if id != 20002 || v["taskchain"] != "Mall" {
+            return None;
+        }
+        match v["details"]["task"].as_str()? {
+            "CreditShop-BuyIt" => {
+                self.pending = true;
+                None
+            }
+            "CreditShop-Bought" if self.pending => {
+                self.pending = false;
+                self.count += 1;
+                Some((Good, format!("已购买信用商品 · 共 {} 笔", self.count)))
+            }
+            "CreditShop-NoMoney" if self.pending => {
+                self.pending = false;
+                Some((Info, "信用不足，停止购买".into()))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn format_event(id: i32, v: &Value) -> Option<Line> {
+    let what = v["what"].as_str().unwrap_or_default();
+    let d = &v["details"];
+    let chain = || task_name(v["taskchain"].as_str().unwrap_or_default());
+    let (level, mut message) = match id {
+        0 => (Error, "MaaCore 内部错误".into()),
+        1 => (Error, format!("MaaCore 初始化失败 {what}")),
+        2 => connection(what, d)?,
+        10000 => (Error, format!("{}失败", chain())),
+        10001 => (Info, format!("任务开始 · {}", chain())),
+        10002 => (Good, format!("任务完成 · {}", chain())),
+        10004 => (Warn, format!("已停止 · {}", chain())),
+        20000 => match what {
+            "UnknownTask" => (Error, format!("资源中未定义任务 {}", list(&d["tasks"]))),
+            "DepotTemplateLoadError" => {
+                (Error, format!("仓库模板加载失败 {}", list(&d["item_ids"])))
+            }
+            "RecruitError" => (Error, "公招识别失败".into()),
+            _ if v["subtask"] == "CreditShoppingTask" => (Warn, "本轮信用购买子任务未完成".into()),
+            _ if v["first"][0] == "VisitBegin" => (Warn, "访问好友失败".into()),
+            // A ProcessTask probe can fail normally, e.g. when looking for a full clue board.
+            _ if v["subtask"] == "ProcessTask" && what.is_empty() => {
+                match v["first"][0].as_str()? {
+                    "ShamareThumbnail" => (Detail, "贸易站未检测到巫恋头像".into()),
+                    "DroneAssistTrade" => (Warn, "贸易站未识别到无人机加速入口，本次未加速".into()),
+                    "UnlockClues" => (Detail, "未检测到可开启的线索交流".into()),
+                    "EndOfClueExchange" => (Detail, "未检测到已结束的线索交流".into()),
+                    "InfrastClueSelfFull" => (Detail, "没有检测到线索已满提示".into()),
+                    "InfrastOperListTabSkillUnClicked" => {
+                        (Detail, "未检测到待切换的基建技能页签".into())
+                    }
+                    "LastBattleStageName" => (Detail, "未识别到上次作战关卡名".into()),
+                    "CreditShop-NoMoney" => (Detail, "未检测到信用不足提示".into()),
+                    "Annihilation" => (Detail, "终端待办中未识别到剿灭入口".into()),
+                    _ => (
+                        Detail,
+                        format!("{} · 未匹配 {}", chain(), list(&v["first"])),
+                    ),
+                }
+            }
+            _ => (
+                Warn,
+                format!(
+                    "{} · {} 失败 {what}",
+                    chain(),
+                    v["subtask"].as_str().unwrap_or_default()
+                ),
+            ),
+        },
+        20001 | 20002 => process(id, d)?,
+        20003 => extra(what, d)?,
+        _ => return None,
+    };
+    if matches!(level, Warn | Error) {
+        for cause in [&v["why"], &d["error"]] {
+            if let Some(reason) = cause.as_str().filter(|s| !s.is_empty()) {
+                message.push_str(&format!(" · {reason}"));
+            }
+        }
+    }
+    Some((level, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stage_drops_show_totals_and_increment() {
+        let event = json!({"what":"StageDrops","details":{
+            "stage":{"stageCode":"AP-5"}, "cur_times":6,
+            "stats":[{"itemName":"采购凭证","quantity":147,"addQuantity":126}],
+            "annihilation_weekly_process":[900,1800]
+        }});
+        let (level, text) = format_event(20003, &event).unwrap();
+        assert_eq!(level, Good);
+        for expected in ["AP-5", "采购凭证 × 147  (+126)", "6 次", "900 / 1800"] {
+            assert!(text.contains(expected));
+        }
+    }
+
+    #[test]
+    fn reports_core_error_without_spurious_queue_completion() {
+        let error = json!({"taskchain":"Fight","details":{"error":"GpuDeviceRemoved"}});
+        let (level, message) = format_event(10000, &error).unwrap();
+        assert_eq!(level, Error);
+        assert!(message.contains("GpuDeviceRemoved"));
+        assert_eq!(format_event(3, &error), None);
+        assert_eq!(
+            format_event(20001, &json!({"details":{"task":"LoadingIcon"}})),
+            None
+        );
+    }
+
+    #[test]
+    fn purchases_follow_confirmations() {
+        let mut shop = Shopping::default();
+        let mut messages = vec![];
+        for task in ["BuyIt", "Bought", "Bought", "BuyIt", "NoMoney", "NoMoney"] {
+            let event =
+                json!({"taskchain":"Mall", "details":{"task":format!("CreditShop-{task}")}});
+            if let Some(line) = shop
+                .event(20002, &event)
+                .or_else(|| format_event(20002, &event))
+            {
+                messages.push(line);
+            }
+        }
+        assert_eq!(
+            messages,
+            [
+                (Good, "已购买信用商品 · 共 1 笔".into()),
+                (Info, "信用不足，停止购买".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn recruit_and_infrast() {
+        let tags =
+            json!({"what":"RecruitResult","details":{"level":5,"result":[{"tags":["资深干员"]}]}});
+        assert_eq!(
+            format_event(20003, &tags),
+            Some((Warn, "最佳组合保底 5 星  资深干员".into()))
+        );
+        let room = json!({"what":"EnterFacility","details":{"facility":"Mfg","index":1}});
+        assert_eq!(
+            format_event(20003, &room),
+            Some((Info, "进入 制造站 02".into()))
+        );
+    }
+}
