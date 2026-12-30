@@ -10,12 +10,11 @@ use std::{
     collections::BTreeMap,
     fs,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub type Items = BTreeMap<String, String>;
@@ -38,16 +37,65 @@ enum WaitFor<'a> {
     Task(&'a str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopState {
+    Running,
+    Watching,
+    InCombat,
+    Waiting(Instant),
+    Stopping,
+}
+
+impl StopState {
+    fn requested(self) -> bool {
+        matches!(self, Self::Waiting(_) | Self::Stopping)
+    }
+
+    fn begin_task(&mut self, task: &Task) {
+        if !self.requested() {
+            *self = if task.kind == Kind::Roguelike && task.params["delay_abort"] == true {
+                Self::Watching
+            } else {
+                Self::Running
+            };
+        }
+    }
+
+    fn event(&mut self, msg: i32, what: &Value) {
+        *self = match (*self, msg, what.as_str()) {
+            (Self::Watching, 20003, Some("StageInfo")) => Self::InCombat,
+            (Self::InCombat, 20003, Some("RoguelikeCombatEnd")) => Self::Watching,
+            (Self::Waiting(_), 20003, Some("RoguelikeCombatEnd")) => Self::Stopping,
+            // A native task may finish without another combat callback.
+            (Self::Waiting(_), 3, _) => Self::Stopping,
+            (Self::InCombat | Self::Watching, 3, _) => Self::Running,
+            _ => return,
+        };
+    }
+
+    fn request(&mut self, now: Instant) {
+        *self = if *self == Self::InCombat {
+            Self::Waiting(now + Duration::from_secs(600))
+        } else {
+            Self::Stopping
+        };
+    }
+
+    fn expired(self, now: Instant) -> bool {
+        matches!(self, Self::Waiting(deadline) if now >= deadline)
+    }
+}
+
 pub struct Run {
     pub operation: Operation,
     pub messages: Receiver<Notice>,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Mutex<StopState>>,
     pub worker: thread::JoinHandle<Result<usize>>,
 }
 impl Run {
     pub fn begin(config: Config, items: Arc<Items>, operation: Operation) -> Self {
         let (tx, messages) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(Mutex::new(StopState::Running));
         let stop = cancel.clone();
         let worker = thread::spawn(move || {
             let core = Core::new(config.gpu)?;
@@ -69,17 +117,23 @@ impl Run {
         }
     }
     pub fn stop(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.lock().unwrap().request(Instant::now());
+    }
+    pub fn force_stop(&self) {
+        *self.cancel.lock().unwrap() = StopState::Stopping;
+    }
+    pub fn waiting_for_combat(&self) -> bool {
+        matches!(*self.cancel.lock().unwrap(), StopState::Waiting(_))
     }
     pub fn stopping(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.cancel.lock().unwrap().requested()
     }
 }
 
 struct Runner {
     core: Core,
     tx: Sender<Notice>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Mutex<StopState>>,
     items: Arc<Items>,
     inventory: BTreeMap<String, i64>,
     outcome: Status,
@@ -110,7 +164,7 @@ impl Runner {
         let _ = self.tx.send(Notice::Log(level, line.into()));
     }
     fn cancelled(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.lock().unwrap().requested()
     }
 
     fn execute(&mut self, cfg: &Config, operation: Operation) -> Result<usize> {
@@ -173,6 +227,7 @@ impl Runner {
     }
 
     fn task(&mut self, task: &Task) -> Result<()> {
+        self.stop.lock().unwrap().begin_task(task);
         let p = &task.params;
         match task.kind {
             Kind::OperProgress if p["plans"].as_array().unwrap().is_empty() => {
@@ -266,10 +321,24 @@ impl Runner {
         let mut skipped = false;
         let mut snapshot = None;
         let mut shopping = Shopping::default();
+        let mut announced = false;
         loop {
-            if self.cancelled() {
+            // Never hold the UI's stop lock across a blocking MaaCore call.
+            let state = *self.stop.lock().unwrap();
+            if state == StopState::Stopping || state.expired(Instant::now()) {
+                if matches!(state, StopState::Waiting(_)) {
+                    *self.stop.lock().unwrap() = StopState::Stopping;
+                    self.log(Level::Warn, "等待战斗结束已达 600 秒，立即停止肉鸽");
+                }
                 self.core.stop()?;
                 return Ok(false);
+            }
+            if matches!(state, StopState::Waiting(_)) && !announced {
+                self.log(
+                    Level::Info,
+                    "等待本场肉鸽战斗结束后停止，最长等待 10 分钟。再次点击可立即停止。",
+                );
+                announced = true;
             }
             let (msg, raw) = match self.core.events.recv_timeout(Duration::from_millis(60)) {
                 Ok(event) => event,
@@ -277,6 +346,9 @@ impl Runner {
                 Err(e) => return Err(e.into()),
             };
             let v: Value = serde_json::from_str(&raw)?;
+            if matches!(msg, 20003 | 3) {
+                self.stop.lock().unwrap().event(msg, &v["what"]);
+            }
             if let Some((level, line)) = shopping.event(msg, &v) {
                 self.log(level, line);
             } else if msg == 10002 && skipped {
@@ -375,6 +447,50 @@ fn add_drops(inventory: &mut BTreeMap<String, i64>, drops: &[Value]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_opted_in_roguelike_combat_delays_stop() {
+        for (kind, enabled) in [
+            (Kind::Fight, true),
+            (Kind::Roguelike, false),
+            (Kind::Roguelike, true),
+        ] {
+            let mut task = Task::new(kind);
+            task.params["delay_abort"] = json!(enabled);
+            let mut state = StopState::Running;
+            state.begin_task(&task);
+            state.event(20003, &json!("StageInfo"));
+            state.request(Instant::now());
+            assert!(state.requested());
+            if kind == Kind::Roguelike && enabled {
+                assert!(matches!(state, StopState::Waiting(_)));
+                state.event(20003, &json!("RoguelikeCombatEnd"));
+            }
+            assert_eq!(state, StopState::Stopping);
+        }
+    }
+
+    #[test]
+    fn combat_wait_ends_on_timeout_second_click_or_task_completion() {
+        let now = Instant::now();
+        let mut between = StopState::InCombat;
+        between.event(20003, &json!("RoguelikeCombatEnd"));
+        between.request(now);
+        assert_eq!(between, StopState::Stopping);
+
+        let mut state = StopState::InCombat;
+        state.request(now);
+        assert!(!state.expired(now + Duration::from_secs(599)));
+        assert!(state.expired(now + Duration::from_secs(600)));
+        let mut finished = state;
+        finished.event(3, &Value::Null);
+        assert_eq!(finished, StopState::Stopping);
+        state.request(now);
+        assert_eq!(state, StopState::Stopping);
+        state.event(20003, &json!("StageInfo"));
+        assert_eq!(state, StopState::Stopping);
+    }
+
     #[test]
     #[ignore = "compares native capture timings on the connected Android device, no inputs"]
     fn capture_costs() -> Result<()> {

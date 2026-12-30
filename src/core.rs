@@ -1,4 +1,4 @@
-use crate::config::{Config, RUNTIME, data_dir};
+use crate::config::{Config, data_dir, runtime_dir};
 use anyhow::{Context, Result, anyhow, ensure};
 use libloading::Library;
 use serde_json::Value;
@@ -41,9 +41,10 @@ impl Api {
         let dir = data_dir();
         fs::create_dir_all(&dir)?;
         let user = CString::new(dir.as_os_str().as_encoded_bytes())?;
-        let root = CString::new(RUNTIME)?;
+        let runtime = runtime_dir();
+        let root = CString::new(runtime.as_os_str().as_encoded_bytes())?;
         let device = CString::new(format!("webgpu:{gpu}"))?;
-        let path = Path::new(RUNTIME).join("libMaaCore.so");
+        let path = runtime.join("libMaaCore.so");
         // SAFETY: all symbol types follow AsstCaller.h and strings are alive for
         // the duration of each call. No other thread initializes global options.
         unsafe {
@@ -58,7 +59,8 @@ impl Api {
             ensure!(set_static(2, device.as_ptr()) != 0, "无法启用 WebGPU {gpu}");
             ensure!(
                 load(root.as_ptr()) != 0,
-                "MaaCore 资源加载失败，请检查 runtime/resource"
+                "MaaCore 资源加载失败，请检查 {}",
+                runtime.join("resource").display()
             );
             // v6.23.5 can return success after reverting a failed GPU session
             // to CPU. It reports the actual inference backends only in asst.log.
@@ -143,8 +145,7 @@ impl Core {
     pub fn connect(&self, config: &Config) -> Result<()> {
         let settings = &config.settings;
         ensure!(
-            settings.touch != "MaaFwAdb"
-                || Path::new(RUNTIME).join("libMaaControlUnit.so").is_file(),
+            settings.touch != "MaaFwAdb" || runtime_dir().join("libMaaControlUnit.so").is_file(),
             "当前 Linux 包缺少 MaaFw ADB 所需的 libMaaControlUnit.so，请另选触控方式"
         );
         let touch = CString::new(settings.touch.as_str())?;
@@ -260,10 +261,20 @@ mod tests {
                 UserDataUpdate => core.append("OperBox", &json!({}))?,
                 OperProgress => core.append(
                     "OperProgress",
-                    &json!({"plans":[{"name":"芬","skill_level":2}]}),
+                    &json!({"plans":[{"name":"芬","skill_level":2},{"name":"陈","skill_mastery":[0,0,3]},
+                        {"name":"阿米娅","role":"Caster","skill_mastery":[1,0,0]}]}),
                 )?,
                 _ => core.append(&format!("{:?}", task.kind), &task.native_params())?,
             }
+        }
+        for p in crate::rogue::presets() {
+            core.append("Roguelike", &crate::rogue::native_params(&p))
+                .with_context(|| format!("肉鸽 {} 模式 {}", p["theme"], p["mode"]))?;
+        }
+        for mode in [16, 32, 48, 0, 1] {
+            let p = crate::reclamation::preset(mode);
+            core.append("Reclamation", &crate::reclamation::native_params(&p))
+                .with_context(|| format!("生息演算模式 {mode}"))?;
         }
         core.stop()?;
         assert!(!core.running());

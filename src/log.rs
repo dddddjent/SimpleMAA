@@ -138,8 +138,19 @@ fn extra(what: &str, d: &Value) -> Option<Line> {
             ),
         ),
         "StageDrops" => (Good, drops(d)),
-        "BlackFlowStrategyStarted" if d["profile"] == "ending1" => {
-            (Info, "黑流树海 · 一结局「强制重启」".into())
+        "BlackFlowStrategyStarted" => {
+            let route = match d["profile"].as_str()? {
+                "ending1" => "一结局「强制重启」",
+                "ending2" => "二结局「维度重构」",
+                "ending3" => "三结局「纠缠，调和」",
+                "investment" => "投资",
+                "burn" => "快速前往第三层",
+                "burn_with_investment" => "投资后前往第三层",
+                "start_run_animals" => "准备局培育动物",
+                "start_run_rewards" | "start_run_rewards_with_investment" => "刷开局奖励",
+                _ => "开始探索",
+            };
+            (Info, format!("黑流树海 · {route}"))
         }
         "StageInfo" => (Info, format!("进入关卡 · {}", d["name"].as_str()?)),
         "StageInfoError" => (Warn, "未识别到关卡信息".into()),
@@ -250,6 +261,18 @@ fn extra(what: &str, d: &Value) -> Option<Line> {
         ),
         "OperProgressDetail" => {
             let name = d["name"].as_str()?;
+            let reason = match d["result_detail"].as_str().unwrap_or_default() {
+                "ResourceInsufficient" => "材料不足",
+                "OperatorNotFound" => "未找到干员",
+                "PrerequisiteNotMet" => "未满足前置培养条件",
+                "ChipNotCraftable" => "无法合成所需芯片",
+                "FormulaLocked" => "配方尚未解锁",
+                "Unsupported" => "不支持此培养目标",
+                "RecognitionFailed" => "页面识别失败",
+                "TrainingRoomBusy" => "训练室已占用",
+                "Interrupt" => "任务中断",
+                detail => detail,
+            };
             match d["result"].as_str()? {
                 "Success" if d["elite"].is_number() => {
                     (Good, format!("{name} 已达到精英 {}", d["elite"]))
@@ -257,18 +280,24 @@ fn extra(what: &str, d: &Value) -> Option<Line> {
                 "Success" if d["skill_level"].is_number() => {
                     (Good, format!("{name} 技能已达到 {} 级", d["skill_level"]))
                 }
-                "Success" => (
-                    Good,
-                    format!("{name} 已达到专精目标 {}", d["skill_mastery"]),
-                ),
-                "Skipped" => (
-                    Warn,
-                    format!("已跳过 {name} · {}", d["result_detail"].as_str()?),
-                ),
-                _ => (
-                    Error,
-                    format!("{name} 培养失败 · {}", d["result_detail"].as_str()?),
-                ),
+                "Success" => {
+                    let (skill, target) = d["skill_mastery"]
+                        .as_array()?
+                        .iter()
+                        .enumerate()
+                        .find(|(_, level)| level.as_u64().is_some_and(|n| n > 0))?;
+                    let level = ["专一", "专二", "专三"][target.as_u64()? as usize - 1];
+                    let label = format!("{name} · {}技能", ["一", "二", "三"][skill]);
+                    match reason {
+                        "AlreadySatisfied" => (Good, format!("{label} 已达{level}")),
+                        "PrerequisiteTraining" => {
+                            (Info, format!("{label} 已启动{level}训练，完成后需继续专精"))
+                        }
+                        _ => (Info, format!("{label} 已启动{level}训练")),
+                    }
+                }
+                "Skipped" => (Warn, format!("已跳过 {name} · {reason}")),
+                _ => (Error, format!("{name} 培养失败 · {reason}")),
             }
         }
         "OperProgressSummary" => (
@@ -301,6 +330,10 @@ fn process(id: i32, d: &Value) -> Option<Line> {
         (20002, "RA1-DeliverWood") => (Detail, "RA-1 · 交付木材"),
         (20002, "RA1-DeliverStone") => (Detail, "RA-1 · 交付石材"),
         (20002, "RA1-FinishConstruction") => (Good, "RA-1 · 本轮建设完成"),
+        (20002, "RA4-OpenConstruction") => (Info, "RA-4 · 开启建设"),
+        (20002, "RA4-FinishConstruction") => (Good, "RA-4 · 本轮建设完成"),
+        (20002, "RA15-OpenConstruction") => (Info, "RA-15 · 开启建设"),
+        (20002, "RA15-FinishConstruction") => (Good, "RA-15 · 本轮建设完成"),
         (20001, "StartButton2" | "AnnihilationConfirm") => (Info, "开始作战"),
         (20001, "StoneConfirm") => (Warn, "使用源石恢复理智"),
         (20001, "AbandonAction" | "FightMissionFailedAndStop") => (Error, "代理作战失败"),
@@ -415,6 +448,19 @@ pub fn format_event(id: i32, v: &Value) -> Option<Line> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mastery_start_and_completion_are_distinct() {
+        let mut data = json!({"name":"陈","result":"Success","result_detail":"PrerequisiteTraining","skill_mastery":[0,0,2]});
+        let (level, line) = extra("OperProgressDetail", &data).unwrap();
+        assert_eq!(level, Info);
+        assert!(line.contains("三技能 已启动专二训练"));
+        data["result_detail"] = json!("AlreadySatisfied");
+        assert_eq!(
+            extra("OperProgressDetail", &data).unwrap().1,
+            "陈 · 三技能 已达专二"
+        );
+    }
 
     #[test]
     fn log_exploration_and_construction() {

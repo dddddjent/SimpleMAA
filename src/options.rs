@@ -8,20 +8,20 @@ use iced::widget::{
 use iced::{Center, Element, Fill};
 use serde_json::{Value, json};
 
-type Ui<'a> = Element<'a, Message>;
+pub(crate) type Ui<'a> = Element<'a, Message>;
 
-fn section(label: &str) -> Ui<'_> {
+pub(crate) fn section(label: &str) -> Ui<'_> {
     row![text(label).size(14).color(BLUE), rule::horizontal(1)]
         .spacing(10)
         .align_y(Center)
         .into()
 }
 
-fn hint(label: &str) -> Ui<'_> {
+pub(crate) fn hint(label: &str) -> Ui<'_> {
     text(label).size(13).color(MUTED).into()
 }
 
-fn field<'a>(label: &'a str, control: impl Into<Ui<'a>>) -> Ui<'a> {
+pub(crate) fn field<'a>(label: &'a str, control: impl Into<Ui<'a>>) -> Ui<'a> {
     row![text(label).size(14).width(95), control.into()]
         .spacing(6)
         .align_y(Center)
@@ -48,14 +48,14 @@ pub fn count<'a>(
     })
 }
 
-fn number(p: &Value, key: &'static str, label: &'static str, zero: &str) -> Ui<'static> {
+pub(crate) fn number(p: &Value, key: &'static str, label: &'static str, zero: &str) -> Ui<'static> {
     field(
         label,
         count(&p[key], zero, move |n| Message::Param(key, json!(n))),
     )
 }
 
-fn toggle(p: &Value, key: &'static str, label: &'static str) -> Ui<'static> {
+pub(crate) fn toggle(p: &Value, key: &'static str, label: &'static str) -> Ui<'static> {
     checkbox(p[key].as_bool().unwrap())
         .label(label)
         .size(17)
@@ -64,7 +64,7 @@ fn toggle(p: &Value, key: &'static str, label: &'static str) -> Ui<'static> {
         .into()
 }
 
-fn choices<'a, T: Copy + PartialEq + 'a, const N: usize>(
+pub(crate) fn choices<'a, T: Copy + PartialEq + 'a, const N: usize>(
     options: [(T, &'static str); N],
     current: T,
     change: impl Fn(T) -> Message + 'a,
@@ -238,7 +238,14 @@ fn edit_plans(plans: &[Value], edit: impl FnOnce(&mut Vec<Value>)) -> Message {
 fn plans(p: &Value) -> Ui<'_> {
     let plans = p["plans"].as_array().unwrap();
     let mut form = Column::new().spacing(10);
-    form = form.push(hint("按顺序培养干员，会消耗养成材料。空计划将跳过。"));
+    form = form.push(hint(
+        "按计划顺序培养，会消耗材料，缺料时会尝试合成。空计划将跳过。",
+    ));
+    if !plans.is_empty() {
+        form = form.push(hint(
+            "专精需精二、技能 7 级。按一至三技能的顺序，每次任务最多启动一级训练。训练室忙时跳过专精。",
+        ));
+    }
     for (i, plan) in plans.iter().enumerate() {
         let label = "培养计划";
         let action = |label: &'static str| {
@@ -270,34 +277,69 @@ fn plans(p: &Value) -> Ui<'_> {
                 })
             })));
         let set = move |key: &'static str, value: Value| edit_plans(plans, |v| v[i][key] = value);
-        form = form
-            .push(
-                input("干员名称", plan["name"].as_str().unwrap())
-                    .on_input(move |s| set("name", json!(s))),
-            )
-            .push(
-                row![
-                    choices(
-                        [(0, "不精英化"), (1, "精英一"), (2, "精英二")],
-                        plan["elite"].as_i64().unwrap(),
-                        move |n| set("elite", json!(n))
-                    ),
-                    choices(
-                        [
-                            (0, "不升技能"),
-                            (2, "技能 2 级"),
-                            (3, "技能 3 级"),
-                            (4, "技能 4 级"),
-                            (5, "技能 5 级"),
-                            (6, "技能 6 级"),
-                            (7, "技能 7 级")
-                        ],
-                        plan["skill_level"].as_i64().unwrap(),
-                        move |n| set("skill_level", json!(n))
-                    )
-                ]
-                .spacing(8),
+        let name = plan["name"].as_str().unwrap();
+        form = form.push(input("干员名称", name).on_input(move |s| {
+            edit_plans(plans, |v| {
+                if s.trim() != name.trim() {
+                    v[i].as_object_mut().unwrap().remove("role");
+                }
+                v[i]["name"] = json!(s);
+            })
+        }));
+        if name.trim() == "阿米娅" {
+            form = form.push(field(
+                "当前职业",
+                choices(
+                    [
+                        ("", "请选择职业"),
+                        ("Caster", "术师"),
+                        ("Warrior", "近卫"),
+                        ("Medic", "医疗"),
+                    ],
+                    plan["role"].as_str().unwrap_or_default(),
+                    move |role| set("role", json!(role)),
+                ),
+            ));
+        }
+        form = form.push(
+            row![
+                choices(
+                    [(0, "不精英化"), (1, "精英一"), (2, "精英二")],
+                    plan["elite"].as_i64().unwrap_or_default(),
+                    move |n| set("elite", json!(n))
+                ),
+                choices(
+                    [
+                        (0, "不升技能"),
+                        (2, "技能 2 级"),
+                        (3, "技能 3 级"),
+                        (4, "技能 4 级"),
+                        (5, "技能 5 级"),
+                        (6, "技能 6 级"),
+                        (7, "技能 7 级")
+                    ],
+                    plan["skill_level"].as_i64().unwrap_or_default(),
+                    move |n| set("skill_level", json!(n))
+                )
+            ]
+            .spacing(8),
+        );
+        let targets: [i64; 3] =
+            std::array::from_fn(|j| plan["skill_mastery"][j].as_i64().unwrap_or_default());
+        let mut mastery = row![].spacing(6);
+        for (j, label) in ["一技能", "二技能", "三技能"].into_iter().enumerate() {
+            let pick = choices(
+                [(0, "不专精"), (1, "专一"), (2, "专二"), (3, "专三")],
+                targets[j],
+                move |n| {
+                    let mut next = targets;
+                    next[j] = n;
+                    set("skill_mastery", json!(next))
+                },
             );
+            mastery = mastery.push(column![hint(label), pick].spacing(4).width(Fill));
+        }
+        form = form.push(mastery);
     }
     form.push(
         button(text("＋ 添加计划").size(14))
@@ -310,61 +352,6 @@ fn plans(p: &Value) -> Ui<'_> {
             }),
     )
     .into()
-}
-
-fn roguelike(p: &Value) -> Ui<'_> {
-    let difficulty = choices(
-        [
-            (-1, "当前难度"),
-            (i64::from(i32::MAX), "最高已解锁难度"),
-            (0, "N0"),
-            (1, "N1"),
-            (2, "N2"),
-            (3, "N3"),
-            (4, "N4"),
-            (5, "N5"),
-            (6, "N6"),
-            (7, "N7"),
-            (8, "N8"),
-            (9, "N9"),
-            (10, "N10"),
-            (11, "N11"),
-            (12, "N12"),
-            (13, "N13"),
-            (14, "N14"),
-            (15, "N15"),
-            (16, "N16"),
-        ],
-        p["difficulty"].as_i64().unwrap(),
-        |n| Message::Param("difficulty", json!(n)),
-    );
-    let mut form = column![
-        section("黑流树海 · 刷等级"),
-        field("目标结局", text("一结局 · 强制重启").size(14)),
-        field("探索难度", difficulty),
-        number(p, "starts_count", "探索次数", "填写次数"),
-        hint("每次开始探索计一次。默认 999999 次，可随时手动停止。"),
-        section("开局配置"),
-        field("分队", text(p["squad"].as_str().unwrap()).size(14)),
-        field("职业组", text(p["roles"].as_str().unwrap()).size(14)),
-        field(
-            "首发干员",
-            text(p["core_char_list"][0]["name"].as_str().unwrap()).size(14)
-        ),
-        section("投资与停止条件"),
-        toggle(p, "investment_enabled", "投资源石锭"),
-    ]
-    .spacing(11);
-    if p["investment_enabled"] == true {
-        form = form.push(toggle(
-            p,
-            "stop_when_investment_full",
-            "储备源石锭达到上限时停止",
-        ));
-    }
-    form.push(toggle(p, "stop_at_final_boss", "在第五层首领战前停止"))
-        .push(toggle(p, "stop_at_max_level", "满级后停止"))
-        .into()
 }
 
 fn recruit(p: &Value) -> Ui<'_> {
@@ -416,15 +403,8 @@ pub fn view<'a>(task: &'a Task, app: &'a App) -> Ui<'a> {
         Kind::Fight => fight(p, app),
         Kind::OperProgress => plans(p),
         Kind::DepotMaintain => return app.depot_view(task),
-        Kind::Roguelike => roguelike(p),
-        Kind::Reclamation => column![
-            section("重启锚点 · RA-1"),
-            text("先通关 RA-1，再从大地图打开关卡。看到右下角的「开启建设」后启动任务。").size(14),
-            hint("自动循环精耕细作、建设、交付资源和结算，点「停止任务」结束。"),
-            hint("如已解锁开局额外携带物品的科技，请先移除基地里提供额外物品的设施。")
-        ]
-        .spacing(12)
-        .into(),
+        Kind::Roguelike => crate::rogue::view(p, &app.roster),
+        Kind::Reclamation => crate::reclamation::view(p),
         Kind::Recruit => recruit(p),
         Kind::Mall => column![
             toggle(p, "visit_friends", "访问好友基建"),
@@ -483,4 +463,55 @@ pub fn view<'a>(task: &'a Task, app: &'a App) -> Ui<'a> {
     .spacing(14)
     .width(Fill)
     .into()
+}
+
+#[cfg(test)]
+mod oper_progress_tests {
+    use super::*;
+
+    #[test]
+    fn mastery_only_preserves_skill_positions() {
+        let mut task = Task::new(Kind::OperProgress);
+        task.params["plans"] = json!([
+            {"name":"维什戴尔","elite":0,"skill_level":0,"skill_mastery":[0,1,3]},
+            {"name":"煌","elite":2,"skill_level":0,"skill_mastery":[0,0,0]},
+            {"name":"芬","elite":0,"skill_level":4}
+        ]);
+        task.validate().unwrap();
+        assert_eq!(
+            task.native_params()["plans"],
+            json!([
+                {"name":"维什戴尔","skill_mastery":[0,1,3]},
+                {"name":"煌","elite":2},
+                {"name":"芬","skill_level":4}
+            ])
+        );
+        let _ = plans(&task.params);
+    }
+
+    #[test]
+    fn mastery_requires_a_target_and_three_valid_levels() {
+        let mut task = Task::new(Kind::OperProgress);
+        for levels in [
+            json!([0, 0, 0]),
+            json!([1, 2]),
+            json!([1, -1, 0]),
+            json!([0, 4, 0]),
+        ] {
+            task.params["plans"] = json!([{"name":"煌","skill_mastery":levels}]);
+            assert!(task.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn amiya_requires_a_profession() {
+        let mut task = Task::new(Kind::OperProgress);
+        task.params["plans"] = json!([{"name":"阿米娅","skill_mastery":[1,0,0]}]);
+        assert!(task.validate().is_err());
+        for role in ["Caster", "Warrior", "Medic"] {
+            task.params["plans"][0]["role"] = json!(role);
+            task.validate().unwrap();
+            assert_eq!(task.native_params()["plans"][0]["role"], role);
+        }
+    }
 }

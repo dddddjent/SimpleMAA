@@ -133,7 +133,9 @@ impl App {
                 (
                     format!("{now}   ·   {:02}:{:02}", elapsed / 60, elapsed % 60),
                     button(
-                        text(if r.stopping() {
+                        text(if r.waiting_for_combat() {
+                            "立即停止"
+                        } else if r.stopping() {
                             "正在停止…"
                         } else if r.operation == Operation::Screenshot {
                             "停止测试"
@@ -146,7 +148,7 @@ impl App {
                         .width(Fill),
                     )
                     .style(button::danger)
-                    .on_press_maybe((!r.stopping()).then_some(Stop)),
+                    .on_press_maybe((!r.stopping() || r.waiting_for_combat()).then_some(Stop)),
                 )
             }
         };
@@ -205,9 +207,9 @@ impl App {
             }
             let stage = task.params["stage"].as_str().unwrap_or_default();
             let summary = if task.kind == Kind::Reclamation {
-                "RA-1"
+                crate::reclamation::summary(&task.params)
             } else if task.kind == Kind::Roguelike {
-                "黑流树海"
+                crate::rogue::summary(&task.params)
             } else if task.kind != Kind::Fight {
                 ""
             } else if !is_open(stage, today) {

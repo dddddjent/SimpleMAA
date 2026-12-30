@@ -101,7 +101,7 @@ impl Job {
     pub fn start(current: Option<Version>) -> Self {
         let (tx, progress) = mpsc::channel();
         let worker =
-            thread::spawn(move || check(Path::new(crate::config::RUNTIME), current.as_ref(), &tx));
+            thread::spawn(move || check(&crate::config::runtime_dir(), current.as_ref(), &tx));
         Self { progress, worker }
     }
 }
@@ -141,6 +141,7 @@ fn check(root: &Path, current: Option<&Version>, tx: &Sender<String>) -> Result<
         return Ok(None);
     }
     tx.send(format!("正在下载 MaaCore v{v}"))?;
+    fs::create_dir_all(root.parent().unwrap())?;
     let mut archive = tempfile::tempfile_in(root.parent().unwrap())?;
     let mut total = 0;
     let mut percent = 0;
@@ -183,6 +184,7 @@ fn stage(root: &Path, version: &Version, archive: impl Read) -> Result<()> {
         "libMaaCore.so",
         "resource/config.json",
         "resource/item_index.json",
+        "resource/battle_data.json",
     ] {
         ensure!(tmp.path().join(name).is_file(), "发布包缺少 {name}");
     }

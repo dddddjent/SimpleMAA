@@ -7,7 +7,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/runtime");
+pub fn runtime_dir() -> PathBuf {
+    home().join(".local/lib/simplemaa")
+}
+
 pub const STAGES: [(&str, &str); 19] = [
     ("", "当前或上次关卡"),
     ("Annihilation", "当期剿灭"),
@@ -214,6 +217,7 @@ impl Task {
         let p = &self.params;
         match self.kind {
             Roguelike => crate::rogue::validate(p)?,
+            Reclamation => crate::reclamation::validate(p)?,
             Fight => {
                 ensure!(
                     p["custom_stage"] != true || p["stage"] != "",
@@ -235,13 +239,29 @@ impl Task {
             Recruit => ensure!(p["times"] != 0, "公招次数应大于 0"),
             OperProgress => {
                 for plan in p["plans"].as_array().unwrap() {
+                    let name = plan["name"].as_str().unwrap().trim();
+                    ensure!(!name.is_empty(), "请填写干员名");
+                    if name == "阿米娅" {
+                        ensure!(
+                            matches!(plan["role"].as_str(), Some("Caster" | "Warrior" | "Medic")),
+                            "请选择阿米娅的职业"
+                        );
+                    }
+                    let mastery = plan
+                        .get("skill_mastery")
+                        .map(|v| serde_json::from_value::<[u8; 3]>(v.clone()))
+                        .transpose()
+                        .context("请为三个技能分别指定 0 到 3 的专精目标")?
+                        .unwrap_or_default();
                     ensure!(
-                        !plan["name"].as_str().unwrap().trim().is_empty(),
-                        "请填写干员名"
+                        mastery.iter().all(|n| *n <= 3),
+                        "{name} 的技能专精目标不能超过专三"
                     );
                     ensure!(
-                        plan["elite"] != 0 || plan["skill_level"] != 0,
-                        "请选择精英化或技能等级"
+                        plan["elite"].as_u64().is_some_and(|n| n > 0)
+                            || plan["skill_level"].as_u64().is_some_and(|n| n > 0)
+                            || mastery != [0; 3],
+                        "请为{name}选择精英化、技能等级或专精目标"
                     );
                 }
             }
@@ -262,6 +282,8 @@ impl Task {
     pub fn native_params(&self) -> Value {
         let mut p = self.params.clone();
         match self.kind {
+            Roguelike => return crate::rogue::native_params(&self.params),
+            Reclamation => return crate::reclamation::native_params(&self.params),
             Fight => {
                 p.as_object_mut().unwrap().remove("custom_stage");
                 let id = p.as_object_mut().unwrap().remove("drop_id").unwrap();
@@ -302,6 +324,10 @@ impl Task {
             }
             OperProgress => {
                 for plan in p["plans"].as_array_mut().unwrap() {
+                    plan["name"] = json!(plan["name"].as_str().unwrap().trim());
+                    if plan["skill_mastery"] == json!([0, 0, 0]) {
+                        plan.as_object_mut().unwrap().remove("skill_mastery");
+                    }
                     plan.as_object_mut()
                         .unwrap()
                         .retain(|_, v| *v != 0 && *v != "");

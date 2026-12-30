@@ -5,6 +5,7 @@ mod drag;
 mod log;
 mod options;
 mod queues;
+mod reclamation;
 mod rogue;
 mod runner;
 mod settings;
@@ -95,6 +96,8 @@ enum Message {
     Rename(String),
     Stage(Option<&'static str>),
     Param(&'static str, Value),
+    TaskParams(Value),
+    RosterSearch(&'static str, usize, String),
     Start(Scope),
     Stop,
     Tick,
@@ -115,6 +118,7 @@ struct App {
     config: Config,
     settings: settings::Panel,
     depot: depot::Panel,
+    roster: rogue::Roster,
     items: Arc<Items>,
     queue_dialog: Option<queues::Dialog>,
     logs: VecDeque<Line>,
@@ -145,6 +149,7 @@ impl App {
             config,
             settings: settings::Panel::default(),
             depot: depot::Panel::default(),
+            roster: rogue::Roster::default(),
             items: Arc::new(items),
             queue_dialog: None,
             logs: VecDeque::new(),
@@ -243,6 +248,10 @@ impl App {
                 Ok(())
             };
             match task.kind {
+                Kind::Roguelike => self
+                    .roster
+                    .validate(&task.native_params())
+                    .with_context(|| format!("第 {} 行 · 开局干员", i + 1))?,
                 Kind::Fight if p["drop_id"] != "" => check(&p["drop_id"])?,
                 Kind::DepotMaintain => {
                     for plan in p["plans"].as_array().unwrap() {
@@ -316,7 +325,7 @@ impl App {
         match message {
             Close => {
                 if let Some(run) = &self.run {
-                    run.stop();
+                    run.force_stop();
                     self.closing = true;
                     self.push(Level::Warn, "正在停止任务并退出…");
                 } else {
@@ -365,7 +374,11 @@ impl App {
             }
             Stop => {
                 if let Some(run) = &self.run {
-                    run.stop();
+                    if run.waiting_for_combat() {
+                        run.force_stop();
+                    } else {
+                        run.stop();
+                    }
                     self.push(Level::Warn, "正在停止，等待 MaaCore 退出当前操作…");
                 }
             }
@@ -377,6 +390,10 @@ impl App {
                 return operation::snap_to("options", operation::RelativeOffset::START);
             }
             _ if self.run.is_some() => return Task::none(),
+            RosterSearch(key, index, query) => {
+                self.roster.search(key, index, query);
+                return Task::none();
+            }
             Queue(action) => return self.manage_queue(action),
             ScrollQueue(y) => {
                 return operation::scroll_to("queue", operation::AbsoluteOffset { x: 0., y });
@@ -468,6 +485,10 @@ impl App {
                 task.params["custom_stage"] = Value::Bool(stage.is_none());
                 task.params["stage"] = Value::from(stage.unwrap_or_default());
                 task.status = Status::Idle;
+            }
+            TaskParams(params) => {
+                tasks[i].params = params;
+                tasks[i].status = Status::Idle;
             }
             Param(key, value) => {
                 if key == "drop_id" && value == "" {

@@ -1,8 +1,8 @@
-use crate::{App, Level, config::RUNTIME, runner::Items, update};
+use crate::{App, Level, config::runtime_dir, runner::Items, update};
 use anyhow::{Context, Result};
 use iced::widget::image;
 use serde_json::Value;
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, sync::Arc};
 
 #[derive(Default)]
 pub struct Panel {
@@ -17,8 +17,8 @@ pub struct Panel {
 
 impl App {
     pub fn load_runtime(&mut self) -> Result<()> {
-        let root = Path::new(RUNTIME);
-        let Some(installation) = update::activate(root)? else {
+        let root = runtime_dir();
+        let Some(installation) = update::activate(&root)? else {
             self.settings.open = true;
             self.push(Level::Info, "首次使用，请先下载 MaaCore 和资源");
             return Ok(());
@@ -42,6 +42,7 @@ impl App {
             .iter()
             .map(|(k, v)| (k.clone(), v["name"].as_str().unwrap().to_owned()))
             .collect();
+        self.roster = crate::rogue::Roster::load(&read("battle_data.json")?["chars"])?;
         self.depot.set_choices(&items);
         self.items = Arc::new(items);
         self.settings.installed = Some(installation);
