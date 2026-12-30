@@ -247,7 +247,7 @@ mod tests {
     fn offline_queue() -> Result<()> {
         let core = Core::new(0)?;
         println!("MaaCore {}", core.version());
-        for task in Config::default().tasks {
+        for task in Config::default().queues.into_iter().flat_map(|q| q.tasks) {
             match task.kind {
                 Spacer => continue,
                 DepotMaintain => {

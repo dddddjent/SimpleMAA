@@ -439,11 +439,9 @@ mod tests {
     fn waydroid_queue_and_stop() -> Result<()> {
         let mut empty = Task::new(Kind::Award);
         empty.params = json!({"enable":false, "award":false});
-        let cfg = Config {
-            tasks: vec![empty; 2],
-            selected: 0,
-            ..Config::default()
-        };
+        let mut cfg = Config::default();
+        cfg.queue_mut().tasks = vec![empty; 2];
+        cfg.queue_mut().selected = 0;
         for stop in [false, true] {
             let run = Run::begin(cfg.clone(), Arc::new(Items::new()), Operation::Queue);
             let mut statuses = vec![];
@@ -496,7 +494,7 @@ mod tests {
     fn paired_chip_drops_reduce_next_plan() {
         let mut inventory = BTreeMap::from([("3262".into(), 15), ("3232".into(), 19)]);
         let config = Config::default();
-        let plans = &config.tasks[7].params["plans"];
+        let plans = &config.queue().tasks[7].params["plans"];
         let fight = target_fight(&plans[1], inventory["3262"], false).unwrap();
         assert_eq!(fight["drops"], json!({"3262":5}));
         assert_eq!(fight["stone"], 0);

@@ -1,8 +1,11 @@
 mod config;
 mod core;
 mod depot;
+mod drag;
 mod log;
 mod options;
+mod queues;
+mod rogue;
 mod runner;
 mod settings;
 mod ui;
@@ -77,12 +80,15 @@ enum Message {
     ShowInventory(bool),
     ExpandPlan(Option<usize>),
     Plan(depot::Edit),
+    Queue(queues::Action),
     Select(usize),
     Toggle(usize, bool),
     All(bool),
     Invert,
     Add(Kind),
     Shift(i32),
+    Reorder { from: usize, to: usize },
+    ScrollQueue(f32),
     Duplicate,
     Delete,
     Undo,
@@ -110,7 +116,7 @@ struct App {
     settings: settings::Panel,
     depot: depot::Panel,
     items: Arc<Items>,
-    deleted: Option<(usize, config::Task)>,
+    queue_dialog: Option<queues::Dialog>,
     logs: VecDeque<Line>,
     follow: bool,
     started: Instant,
@@ -140,7 +146,7 @@ impl App {
             settings: settings::Panel::default(),
             depot: depot::Panel::default(),
             items: Arc::new(items),
-            deleted: None,
+            queue_dialog: None,
             logs: VecDeque::new(),
             follow: true,
             started: Instant::now(),
@@ -150,7 +156,8 @@ impl App {
         app.push(
             Level::Info,
             format!(
-                "已载入 {} 项任务，勾选 {} 项",
+                "「{}」已载入 {} 项任务，勾选 {} 项",
+                app.config.queue().name,
                 app.config.task_count(),
                 app.count()
             ),
@@ -172,14 +179,24 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let close = window::close_requests().map(|_| Message::Close);
-        if self.run.is_some() || self.settings.job.is_some() {
-            Subscription::batch([
-                close,
-                time::every(Duration::from_millis(100)).map(|_| Message::Tick),
-            ])
-        } else {
-            close
+        let mut subscriptions = vec![close];
+        if self.queue_dialog.is_some() {
+            subscriptions.push(iced::event::listen_with(|event, _, _| {
+                use iced::keyboard::{Event, Key, key::Named};
+                matches!(
+                    event,
+                    iced::Event::Keyboard(Event::KeyPressed {
+                        key: Key::Named(Named::Escape),
+                        ..
+                    })
+                )
+                .then_some(Message::Queue(queues::Action::Cancel))
+            }));
         }
+        if self.run.is_some() || self.settings.job.is_some() {
+            subscriptions.push(time::every(Duration::from_millis(100)).map(|_| Message::Tick));
+        }
+        Subscription::batch(subscriptions)
     }
 
     fn count(&self) -> usize {
@@ -198,12 +215,12 @@ impl App {
 
     fn run_config(&self, scope: Scope) -> Config {
         let mut config = self.config.clone();
-        for (i, t) in config.tasks.iter_mut().enumerate() {
+        for (i, t) in config.queue_mut().tasks.iter_mut().enumerate() {
             t.enabled = t.kind != Kind::Spacer
                 && match scope {
                     Scope::Queue => t.enabled,
-                    Scope::Once => i == self.config.selected,
-                    Scope::FromHere => i >= self.config.selected && t.enabled,
+                    Scope::Once => i == self.config.queue().selected,
+                    Scope::FromHere => i >= self.config.queue().selected && t.enabled,
                 };
         }
         config
@@ -236,10 +253,16 @@ impl App {
             }
         }
         save(&config_path(), &self.config)?;
-        for task in &mut self.config.tasks {
+        for task in &mut self.config.queue_mut().tasks {
             task.status = Status::Idle;
         }
-        self.push(Level::Info, format!("开始执行 {n} 项任务，正在加载核心…"));
+        self.push(
+            Level::Info,
+            format!(
+                "「{}」开始执行 {n} 项任务，正在加载核心…",
+                config.queue().name
+            ),
+        );
         self.started = Instant::now();
         self.run = Some(Run::begin(config, self.items.clone(), Operation::Queue));
         Ok(())
@@ -254,7 +277,7 @@ impl App {
         let changed = finished || !messages.is_empty();
         for msg in messages {
             match msg {
-                Notice::Status(i, status) => self.config.tasks[i].status = status,
+                Notice::Status(i, status) => self.config.queue_mut().tasks[i].status = status,
                 Notice::Log(l, s) => self.push(l, s),
                 Notice::DepotUpdated => self.reload_inventory(),
                 Notice::Preview(img) => {
@@ -269,7 +292,7 @@ impl App {
             let stopped = run.stopping();
             match run.worker.join() {
                 Err(_) => {
-                    for task in &mut self.config.tasks {
+                    for task in &mut self.config.queue_mut().tasks {
                         if task.status == Status::Running {
                             task.status = Status::Failed;
                         }
@@ -309,6 +332,9 @@ impl App {
                     return Task::none();
                 }
             }
+            _ if self.queue_dialog.is_some() && !matches!(message, Queue(_)) => {
+                return Task::none();
+            }
             Copy => {
                 return clipboard::write(
                     self.logs
@@ -344,13 +370,17 @@ impl App {
                 }
             }
             Select(i) => {
-                self.config.selected = i;
+                self.config.queue_mut().selected = i;
                 self.depot.expanded = None;
                 self.depot.show_all = false;
                 self.save_config();
                 return operation::snap_to("options", operation::RelativeOffset::START);
             }
             _ if self.run.is_some() => return Task::none(),
+            Queue(action) => return self.manage_queue(action),
+            ScrollQueue(y) => {
+                return operation::scroll_to("queue", operation::AbsoluteOffset { x: 0., y });
+            }
             Start(_) | TestConnection if self.settings.installed.is_none() => {
                 self.push(Level::Warn, "请先在设置中安装 MaaCore");
             }
@@ -370,8 +400,13 @@ impl App {
                 }
             }
             edit => {
+                let changed_task =
+                    matches!(edit, Reorder { from, .. } if from != self.config.queue().selected);
                 self.edit(edit);
                 self.save_config();
+                if changed_task {
+                    return operation::snap_to("options", operation::RelativeOffset::START);
+                }
                 return Task::none();
             }
         }
@@ -390,15 +425,18 @@ impl App {
 
     fn edit(&mut self, edit: Message) {
         use Message::*;
-        let tasks = &mut self.config.tasks;
-        let i = self.config.selected;
+        let queue = self.config.queue_mut();
+        let tasks = &mut queue.tasks;
+        let i = queue.selected;
         if matches!(
             edit,
             Profile(_) | Address(_) | AdbPath(_) | Touch(_) | AdbLite(_)
         ) {
             self.settings.preview = None;
         }
-        if matches!(edit, Add(_) | Duplicate | Delete | Undo) {
+        if matches!(edit, Add(_) | Duplicate | Delete | Undo)
+            || matches!(edit, Reorder { from, .. } if from != i)
+        {
             self.depot.expanded = None;
             self.depot.show_all = false;
         }
@@ -440,23 +478,28 @@ impl App {
             }
             Add(kind) => {
                 if kind == Kind::StartUp
-                    && self
+                    && queue
                         .deleted
                         .as_ref()
                         .is_some_and(|(_, t)| t.kind == Kind::StartUp)
                 {
-                    self.deleted = None;
+                    queue.deleted = None;
                 }
                 let index = (i + 1).min(tasks.len());
                 tasks.insert(index, config::Task::new(kind));
-                self.config.selected = index;
+                queue.selected = index;
             }
             Shift(step) => {
                 let j = i.saturating_add_signed(step as isize);
                 if j < tasks.len() {
                     tasks.swap(i, j);
-                    self.config.selected = j;
+                    queue.selected = j;
                 }
+            }
+            Reorder { from, to } => {
+                let task = tasks.remove(from);
+                tasks.insert(to, task);
+                queue.selected = to;
             }
             Duplicate => {
                 let mut copy = tasks[i].clone();
@@ -466,16 +509,16 @@ impl App {
                 }
                 copy.enabled = false;
                 tasks.insert(i + 1, copy);
-                self.config.selected += 1;
+                queue.selected += 1;
             }
             Delete => {
-                self.deleted = Some((i, tasks.remove(i)));
-                self.config.selected = i.min(tasks.len().saturating_sub(1));
+                queue.deleted = Some((i, tasks.remove(i)));
+                queue.selected = i.min(tasks.len().saturating_sub(1));
             }
             Undo => {
-                if let Some((index, task)) = self.deleted.take() {
-                    self.config.selected = index.min(tasks.len());
-                    tasks.insert(self.config.selected, task);
+                if let Some((index, task)) = queue.deleted.take() {
+                    queue.selected = index.min(tasks.len());
+                    tasks.insert(queue.selected, task);
                 }
             }
             _ => unreachable!(),
@@ -492,16 +535,17 @@ mod tests {
     #[test]
     fn queue_scopes_and_edits() {
         let mut app = App::with_config(Config::default(), Items::new());
-        assert_eq!(app.config.tasks.len(), 17);
+        assert_eq!(app.config.queue().tasks.len(), 17);
         assert_eq!(app.count(), 12);
-        for index in 0..app.config.tasks.len() {
-            app.config.selected = index;
+        for index in 0..app.config.queue().tasks.len() {
+            app.config.queue_mut().selected = index;
             let _ = app.view();
-            app.config.tasks[index].validate().unwrap();
+            app.config.queue().tasks[index].validate().unwrap();
         }
-        app.config.selected = 4;
+        app.config.queue_mut().selected = 4;
         let enabled = |cfg: Config| {
-            cfg.tasks
+            cfg.queue()
+                .tasks
                 .iter()
                 .enumerate()
                 .filter_map(|(i, t)| t.enabled.then_some(i))
@@ -512,23 +556,41 @@ mod tests {
             enabled(app.run_config(Scope::FromHere)),
             [6, 7, 8, 9, 10, 12, 13, 14, 15]
         );
-        assert!(!app.config.tasks[4].enabled);
+        assert!(!app.config.queue().tasks[4].enabled);
         app.edit(Duplicate);
         app.edit(Param("stage", json!("1-7")));
         app.edit(Shift(-1));
-        assert_eq!(app.config.tasks[4].params["stage"], "1-7");
-        assert_eq!(app.config.tasks[5].params["stage"], "PR-D-2");
+        assert_eq!(app.config.queue().tasks[4].params["stage"], "1-7");
+        assert_eq!(app.config.queue().tasks[5].params["stage"], "PR-D-2");
         app.edit(Delete);
         app.edit(Undo);
-        assert_eq!(app.config.tasks[4].params["stage"], "1-7");
+        assert_eq!(app.config.queue().tasks[4].params["stage"], "1-7");
         app.edit(Invert);
         assert_eq!(app.count(), 3);
     }
 
     #[test]
+    fn dragging_keeps_task_settings_selection_and_status() {
+        let mut app = App::with_config(Config::default(), Items::new());
+        app.config.queue_mut().tasks[4].status = Status::Completed;
+        app.edit(Reorder { from: 4, to: 1 });
+        assert_eq!(app.config.queue().selected, 1);
+        let moved = &app.config.queue().tasks[1];
+        assert_eq!(moved.params["stage"], "PR-D-2");
+        assert_eq!(moved.status, Status::Completed);
+        assert!(!moved.enabled);
+        assert_eq!(app.config.queue().tasks[2].kind, Kind::Infrast);
+        app.edit(Reorder { from: 3, to: 16 });
+        assert_eq!(app.config.queue().selected, 16);
+        assert_eq!(app.config.queue().tasks[16].kind, Kind::Spacer);
+        assert_eq!(app.config.queue().tasks[3].params["stage"], "Annihilation");
+        assert_eq!(app.count(), 12);
+    }
+
+    #[test]
     fn spacer_cannot_run() {
         let mut app = App::with_config(Config::default(), Items::new());
-        app.config.selected = 2;
+        app.config.queue_mut().selected = 2;
         assert_eq!(app.config.task_count(), 14);
         app.edit(All(true));
         assert_eq!(app.count(), 14);
@@ -537,9 +599,9 @@ mod tests {
         assert_eq!(app.count(), 0);
         app.edit(Duplicate);
         app.edit(Shift(-1));
-        assert_eq!(app.config.tasks[2].kind, Kind::Spacer);
+        assert_eq!(app.config.queue().tasks[2].kind, Kind::Spacer);
         assert_eq!(app.config.task_count(), 14);
-        let rooms = app.config.tasks[1].native_params()["facility"].clone();
+        let rooms = app.config.queue().tasks[1].native_params()["facility"].clone();
         for room in ["AssistantChange", "Recycle"] {
             assert!(rooms.as_array().unwrap().contains(&json!(room)));
         }
@@ -556,23 +618,29 @@ mod tests {
         let _ = app.view();
         assert_eq!(app.run_config(Scope::Queue).settings.touch, "maatouch");
         let _ = app.update(SettingsPage(false));
-        app.config.selected = 7;
+        app.config.queue_mut().selected = 7;
         app.edit(Plan(depot::Edit::Add));
         app.edit(Plan(depot::Edit::Set(18, "id", json!("3303"))));
         app.edit(Plan(depot::Edit::Move(18, 17)));
-        assert_eq!(app.config.tasks[7].params["plans"][17]["id"], "3303");
+        assert_eq!(
+            app.config.queue().tasks[7].params["plans"][17]["id"],
+            "3303"
+        );
         let _ = app.view();
         app.edit(Plan(depot::Edit::Remove(17)));
-        assert_eq!(app.config.tasks[7].params["plans"][17]["id"], "4001");
+        assert_eq!(
+            app.config.queue().tasks[7].params["plans"][17]["id"],
+            "4001"
+        );
     }
 
     #[test]
     fn preset_and_custom_stages() {
         let mut app = App::with_config(Config::default(), Items::new());
-        app.config.selected = 3;
+        app.config.queue_mut().selected = 3;
         for (code, label) in config::STAGES {
             app.edit(Stage(Some(code)));
-            let task = &app.config.tasks[3];
+            let task = &app.config.queue().tasks[3];
             assert_eq!(config::stage_label(code), label);
             assert!(!label.contains("Annihilation"));
             assert_eq!(task.native_params()["stage"], code);
@@ -580,10 +648,10 @@ mod tests {
             let _ = app.view();
         }
         app.edit(Stage(None));
-        assert!(app.config.tasks[3].validate().is_err());
+        assert!(app.config.queue().tasks[3].validate().is_err());
         app.edit(Param("stage", json!("11-7")));
-        assert_eq!(app.config.tasks[3].native_params()["stage"], "11-7");
-        assert_eq!(app.config.tasks[3].params["custom_stage"], true);
+        assert_eq!(app.config.queue().tasks[3].native_params()["stage"], "11-7");
+        assert_eq!(app.config.queue().tasks[3].params["custom_stage"], true);
     }
 
     #[test]
@@ -617,23 +685,32 @@ mod tests {
     fn params_and_persistence() -> Result<()> {
         let path = std::env::temp_dir().join(format!("simplemaa-{}.json", std::process::id()));
         let mut cfg = Config::load(&path)?;
-        let p = &mut cfg.tasks[9].params;
+        let p = &mut cfg.queue_mut().tasks[9].params;
         p["drop_id"] = json!("4001");
-        assert!(cfg.tasks[9].validate().is_err());
-        cfg.tasks[9].params["drop_count"] = json!(1000);
-        cfg.tasks[9].status = Status::Completed;
+        assert!(cfg.queue().tasks[9].validate().is_err());
+        cfg.queue_mut().tasks[9].params["drop_count"] = json!(1000);
+        cfg.queue_mut().tasks[9].status = Status::Completed;
         cfg.settings.auto_update = false;
         save(&path, &cfg)?;
         let saved = Config::load(&path)?;
-        assert_eq!(saved.tasks[9].status, Status::Idle);
+        assert_eq!(saved.queue().tasks[9].status, Status::Idle);
         assert!(!saved.settings.auto_update);
         std::fs::remove_file(path)?;
-        let fight = saved.tasks[9].native_params();
+        let fight = saved.queue().tasks[9].native_params();
         assert_eq!(fight["drops"], json!({"4001":1000}));
         assert_eq!(fight["times"], i32::MAX);
         assert_eq!(fight["stone"], 0);
-        assert_eq!(saved.tasks[7].params["plans"].as_array().unwrap().len(), 18);
-        assert_eq!(saved.tasks[12].native_params()["select"], json!([4]));
+        assert_eq!(
+            saved.queue().tasks[7].params["plans"]
+                .as_array()
+                .unwrap()
+                .len(),
+            18
+        );
+        assert_eq!(
+            saved.queue().tasks[12].native_params()["select"],
+            json!([4])
+        );
         Ok(())
     }
 }

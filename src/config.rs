@@ -90,11 +90,13 @@ pub enum Kind {
     Mall,
     Award,
     UserDataUpdate,
+    Roguelike,
+    Reclamation,
 }
 use Kind::*;
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [
+    pub const ALL: [Kind; 12] = [
         Spacer,
         StartUp,
         Infrast,
@@ -105,6 +107,8 @@ impl Kind {
         Mall,
         Award,
         UserDataUpdate,
+        Roguelike,
+        Reclamation,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -118,6 +122,8 @@ impl Kind {
             Mall => "信用收支",
             Award => "领取奖励",
             UserDataUpdate => "更新数据",
+            Roguelike => "自动肉鸽",
+            Reclamation => "生息演算",
         }
     }
 }
@@ -173,6 +179,8 @@ impl Task {
             Award => json!({"award":true, "mail":false, "recruit":false, "orundum":false,
                             "mining":false,"specialaccess":false,"signinevent":false}),
             UserDataUpdate => json!({"oper_box":true, "depot":true, "interval":"每周"}),
+            Roguelike => crate::rogue::params(),
+            Reclamation => json!({"theme":"RelaunchAnchor", "mode":16}),
         };
         Self {
             kind,
@@ -205,6 +213,7 @@ impl Task {
     pub fn validate(&self) -> Result<()> {
         let p = &self.params;
         match self.kind {
+            Roguelike => crate::rogue::validate(p)?,
             Fight => {
                 ensure!(
                     p["custom_stage"] != true || p["stage"] != "",
@@ -331,8 +340,37 @@ pub struct Config {
     pub adb: String,
     pub address: String,
     pub gpu: u32,
+    pub active: usize,
+    pub queues: Vec<Queue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Queue {
+    pub name: String,
     pub selected: usize,
     pub tasks: Vec<Task>,
+    #[serde(skip)]
+    pub deleted: Option<(usize, Task)>,
+}
+
+impl Queue {
+    pub fn new(name: &str, tasks: Vec<Task>) -> Self {
+        Self {
+            name: name.into(),
+            selected: 0,
+            tasks,
+            deleted: None,
+        }
+    }
+
+    pub fn duplicate(&self, name: &str) -> Self {
+        let mut copy = Self::new(name, self.tasks.clone());
+        copy.selected = self.selected;
+        for task in &mut copy.tasks {
+            task.status = Status::Idle;
+        }
+        copy
+    }
 }
 
 impl Default for Config {
@@ -353,11 +391,9 @@ impl Default for Config {
         }
         plans.push(json!({"stage":"CE-6","id":"4001","count":10_000_000}));
         depot.params["plans"] = Value::Array(plans);
-        Self {
-            settings: Settings::default(),
-            adb: "/usr/bin/adb".into(),
-            address: "192.168.240.112:5555".into(),
-            gpu: 0,
+        let daily = Queue {
+            name: "日常".into(),
+            deleted: None,
             selected: 9,
             tasks: vec![
                 Task::new(StartUp),
@@ -377,6 +413,18 @@ impl Default for Config {
                 Task::new(Award),
                 Task::new(UserDataUpdate),
                 Task::new(Spacer),
+            ],
+        };
+        Self {
+            settings: Settings::default(),
+            adb: "/usr/bin/adb".into(),
+            address: "192.168.240.112:5555".into(),
+            gpu: 0,
+            active: 0,
+            queues: vec![
+                daily,
+                Queue::new("肉鸽", vec![Task::new(Roguelike)]),
+                Queue::new("生息演算", vec![Task::new(Reclamation)]),
             ],
         }
     }
@@ -401,12 +449,25 @@ pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 impl Config {
+    pub fn queue(&self) -> &Queue {
+        &self.queues[self.active]
+    }
+
+    pub fn queue_mut(&mut self) -> &mut Queue {
+        &mut self.queues[self.active]
+    }
+
     pub fn task_count(&self) -> usize {
-        self.tasks.iter().filter(|t| t.kind != Spacer).count()
+        self.queue()
+            .tasks
+            .iter()
+            .filter(|t| t.kind != Spacer)
+            .count()
     }
 
     pub fn enabled_tasks(&self) -> impl Iterator<Item = (usize, &Task)> {
-        self.tasks
+        self.queue()
+            .tasks
             .iter()
             .enumerate()
             .filter(|(_, t)| t.kind != Spacer && t.enabled)
@@ -418,6 +479,14 @@ impl Config {
         }
         let config: Self =
             serde_json::from_slice(&fs::read(path)?).context("读取 SimpleMAA 配置失败")?;
+        ensure!(config.active < config.queues.len(), "当前队列不存在");
+        for queue in &config.queues {
+            ensure!(
+                queue.selected < queue.tasks.len().max(1),
+                "队列「{}」的选中行无效",
+                queue.name
+            );
+        }
         Ok(config)
     }
 }

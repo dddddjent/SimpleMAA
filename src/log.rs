@@ -138,6 +138,32 @@ fn extra(what: &str, d: &Value) -> Option<Line> {
             ),
         ),
         "StageDrops" => (Good, drops(d)),
+        "BlackFlowStrategyStarted" if d["profile"] == "ending1" => {
+            (Info, "黑流树海 · 一结局「强制重启」".into())
+        }
+        "StageInfo" => (Info, format!("进入关卡 · {}", d["name"].as_str()?)),
+        "StageInfoError" => (Warn, "未识别到关卡信息".into()),
+        "RoguelikeCombatEnd" => (Detail, "肉鸽战斗结束".into()),
+        "RoguelikeInvestment" => (
+            Good,
+            format!(
+                "投资 {} 锭 · 累计 {} 锭 · 现有储备 {} 锭",
+                d["count"].as_u64()?,
+                d["total"].as_u64()?,
+                d["deposit"].as_u64()?
+            ),
+        ),
+        "RoguelikeInvestmentReachFull" => (Info, "储备源石锭已满".into()),
+        "RoguelikeInvestmentReachLimit" => (Info, "已达到投资次数上限".into()),
+        "RoguelikeSettlement" => {
+            let passed = d["game_pass"] == true;
+            let result = if passed { "通关" } else { "探索结束" };
+            let mut line = format!("肉鸽{result} · 第 {} 层", d["floor"].as_u64()?);
+            if let Some(score) = d["score"].as_u64() {
+                line.push_str(&format!(" · 得分 {score}"));
+            }
+            (if passed { Good } else { Info }, line)
+        }
         "UseMedicine" => (
             Info,
             format!(
@@ -261,6 +287,20 @@ fn extra(what: &str, d: &Value) -> Option<Line> {
 fn process(id: i32, d: &Value) -> Option<Line> {
     let task = d["task"].as_str()?.rsplit('@').next()?;
     let (level, text) = match (id, task) {
+        (20001, "StartExplore") => {
+            return Some((
+                Info,
+                format!(
+                    "开始探索 · {} / {}",
+                    d["exec_times"].as_u64()?,
+                    d["max_times"].as_u64()?
+                ),
+            ));
+        }
+        (20002, "RA1-OpenConstruction") => (Info, "RA-1 · 开启建设"),
+        (20002, "RA1-DeliverWood") => (Detail, "RA-1 · 交付木材"),
+        (20002, "RA1-DeliverStone") => (Detail, "RA-1 · 交付石材"),
+        (20002, "RA1-FinishConstruction") => (Good, "RA-1 · 本轮建设完成"),
         (20001, "StartButton2" | "AnnihilationConfirm") => (Info, "开始作战"),
         (20001, "StoneConfirm") => (Warn, "使用源石恢复理智"),
         (20001, "AbandonAction" | "FightMissionFailedAndStop") => (Error, "代理作战失败"),
@@ -375,6 +415,25 @@ pub fn format_event(id: i32, v: &Value) -> Option<Line> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn log_exploration_and_construction() {
+        let event = json!({"details":{"task":"StartExplore","exec_times":5,"max_times":999999}});
+        assert_eq!(
+            format_event(20001, &event).unwrap().1,
+            "开始探索 · 5 / 999999"
+        );
+        let event = json!({"what":"RoguelikeSettlement","details":{"game_pass":true,"score":677,"floor":5}});
+        assert_eq!(
+            format_event(20003, &event),
+            Some((Good, "肉鸽通关 · 第 5 层 · 得分 677".into()))
+        );
+        let event = json!({"details":{"task":"RelaunchAnchor@RA@RA1-FinishConstruction"}});
+        assert_eq!(
+            format_event(20002, &event).unwrap().1,
+            "RA-1 · 本轮建设完成"
+        );
+    }
 
     #[test]
     fn stage_drops_show_totals_and_increment() {

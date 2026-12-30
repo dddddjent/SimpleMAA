@@ -312,6 +312,61 @@ fn plans(p: &Value) -> Ui<'_> {
     .into()
 }
 
+fn roguelike(p: &Value) -> Ui<'_> {
+    let difficulty = choices(
+        [
+            (-1, "当前难度"),
+            (i64::from(i32::MAX), "最高已解锁难度"),
+            (0, "N0"),
+            (1, "N1"),
+            (2, "N2"),
+            (3, "N3"),
+            (4, "N4"),
+            (5, "N5"),
+            (6, "N6"),
+            (7, "N7"),
+            (8, "N8"),
+            (9, "N9"),
+            (10, "N10"),
+            (11, "N11"),
+            (12, "N12"),
+            (13, "N13"),
+            (14, "N14"),
+            (15, "N15"),
+            (16, "N16"),
+        ],
+        p["difficulty"].as_i64().unwrap(),
+        |n| Message::Param("difficulty", json!(n)),
+    );
+    let mut form = column![
+        section("黑流树海 · 刷等级"),
+        field("目标结局", text("一结局 · 强制重启").size(14)),
+        field("探索难度", difficulty),
+        number(p, "starts_count", "探索次数", "填写次数"),
+        hint("每次开始探索计一次。默认 999999 次，可随时手动停止。"),
+        section("开局配置"),
+        field("分队", text(p["squad"].as_str().unwrap()).size(14)),
+        field("职业组", text(p["roles"].as_str().unwrap()).size(14)),
+        field(
+            "首发干员",
+            text(p["core_char_list"][0]["name"].as_str().unwrap()).size(14)
+        ),
+        section("投资与停止条件"),
+        toggle(p, "investment_enabled", "投资源石锭"),
+    ]
+    .spacing(11);
+    if p["investment_enabled"] == true {
+        form = form.push(toggle(
+            p,
+            "stop_when_investment_full",
+            "储备源石锭达到上限时停止",
+        ));
+    }
+    form.push(toggle(p, "stop_at_final_boss", "在第五层首领战前停止"))
+        .push(toggle(p, "stop_at_max_level", "满级后停止"))
+        .into()
+}
+
 fn recruit(p: &Value) -> Ui<'_> {
     let confirm = p["confirm"].as_array().unwrap();
     let mut stars = row![].spacing(10);
@@ -361,6 +416,15 @@ pub fn view<'a>(task: &'a Task, app: &'a App) -> Ui<'a> {
         Kind::Fight => fight(p, app),
         Kind::OperProgress => plans(p),
         Kind::DepotMaintain => return app.depot_view(task),
+        Kind::Roguelike => roguelike(p),
+        Kind::Reclamation => column![
+            section("重启锚点 · RA-1"),
+            text("先通关 RA-1，再从大地图打开关卡。看到右下角的「开启建设」后启动任务。").size(14),
+            hint("自动循环精耕细作、建设、交付资源和结算，点「停止任务」结束。"),
+            hint("如已解锁开局额外携带物品的科技，请先移除基地里提供额外物品的设施。")
+        ]
+        .spacing(12)
+        .into(),
         Kind::Recruit => recruit(p),
         Kind::Mall => column![
             toggle(p, "visit_friends", "访问好友基建"),

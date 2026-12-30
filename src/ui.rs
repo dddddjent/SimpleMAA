@@ -25,7 +25,7 @@ const BOLD: Font = Font {
 };
 type Ui<'a> = Element<'a, Message>;
 
-fn surface(_: &Theme) -> container::Style {
+pub(crate) fn surface(_: &Theme) -> container::Style {
     container::Style::default()
         .background(PANEL)
         .border(Border {
@@ -66,9 +66,12 @@ impl App {
             row![self.queue(), self.editor(), self.log_view()]
         };
         let body = panels.spacing(12).height(Fill).padding(14);
-        container(column![header, body])
-            .style(|_| container::background(BASE))
-            .into()
+        let page = container(column![header, body]).style(|_| container::background(BASE));
+        if let Some(dialog) = &self.queue_dialog {
+            iced::widget::stack![page, dialog.view(&self.config)].into()
+        } else {
+            page.into()
+        }
     }
 
     fn header(&self) -> Ui<'_> {
@@ -114,6 +117,7 @@ impl App {
                 let elapsed = self.started.elapsed().as_secs();
                 let now = self
                     .config
+                    .queue()
                     .tasks
                     .iter()
                     .find(|task| task.status == Status::Running)
@@ -166,14 +170,14 @@ impl App {
     }
 
     fn queue(&self) -> Ui<'_> {
-        let tasks = &self.config.tasks;
+        let tasks = &self.config.queue().tasks;
         let idle = self.run.is_none();
         let n = tasks.len();
-        let i = self.config.selected;
+        let i = self.config.queue().selected;
         let total = self.config.task_count();
         let all = self.count() == total;
         let head = row![
-            title("任务队列"),
+            text("任务").size(14).color(MUTED),
             badge(format!("{} / {total}", self.count())),
             space().width(Fill),
             flat(
@@ -190,22 +194,21 @@ impl App {
             let selected = index == i;
             if task.kind == Kind::Spacer {
                 list = list.push(
-                    button(rule::horizontal(1))
+                    container(rule::horizontal(1))
                         .padding([8, 10])
                         .width(Fill)
-                        .style(move |theme, status| {
-                            let mut style = button::text(theme, status);
-                            if selected || status == button::Status::Hovered {
-                                style.background = Some(HIGHLIGHT.into());
-                            }
-                            style
-                        })
-                        .on_press(Select(index)),
+                        .style(move |_| {
+                            container::background(if selected { HIGHLIGHT } else { PANEL })
+                        }),
                 );
                 continue;
             }
             let stage = task.params["stage"].as_str().unwrap_or_default();
-            let summary = if task.kind != Kind::Fight {
+            let summary = if task.kind == Kind::Reclamation {
+                "RA-1"
+            } else if task.kind == Kind::Roguelike {
+                "黑流树海"
+            } else if task.kind != Kind::Fight {
                 ""
             } else if !is_open(stage, today) {
                 "未开放"
@@ -238,15 +241,13 @@ impl App {
                 _ => tone,
             };
             let label = text(task.title()).width(Fill).size(14).color(label_color);
-            let select = button(
+            let select = container(
                 row![label, text(tag).size(12).color(tone)]
                     .align_y(Center)
                     .spacing(4),
             )
-            .style(button::text)
             .width(Fill)
-            .padding([5, 3])
-            .on_press(Select(index));
+            .padding([5, 3]);
             let line = row![
                 checkbox(task.enabled)
                     .size(16)
@@ -274,7 +275,7 @@ impl App {
             flat("删除", can_edit.then_some(Delete))
         ]
         .align_y(Center);
-        if self.deleted.is_some() {
+        if self.config.queue().deleted.is_some() {
             tools = tools.push(flat("撤销", idle.then_some(Undo)));
         }
         let kinds: Vec<_> = Kind::ALL
@@ -292,8 +293,11 @@ impl App {
             );
         }
         container(column![
-            container(head).padding([13, 16]),
-            scrollable(list).id("queue").height(Fill).width(Fill),
+            container(column![self.queue_picker(), head].spacing(4)).padding([10, 12]),
+            scrollable(crate::drag::sortable(list, idle))
+                .id("queue")
+                .height(Fill)
+                .width(Fill),
             container(bottom).padding([11, 12])
         ])
         .height(Fill)
@@ -303,11 +307,13 @@ impl App {
     }
 
     fn editor(&self) -> Ui<'_> {
-        let body: Ui = if let Some(task) = self.config.tasks.get(self.config.selected) {
+        let body: Ui = if let Some(task) =
+            self.config.queue().tasks.get(self.config.queue().selected)
+        {
             let head = row![
                 title(task.kind.label()),
                 space().width(Fill),
-                text(format!("第 {:02} 行", self.config.selected + 1))
+                text(format!("第 {:02} 行", self.config.queue().selected + 1))
                     .size(13)
                     .color(MUTED)
             ]

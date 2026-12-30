@@ -8,7 +8,7 @@ anyhow = "1"
 chrono = "0.4"
 curl = "0.4"
 flate2 = "1"
-iced = { version = "0.14", features = ["tokio", "image-without-codecs"] }
+iced = { version = "0.14", features = ["tokio", "image-without-codecs", "advanced"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 libloading = "0.8"
 rustix = { version = "1", features = ["fs"] }
