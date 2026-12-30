@@ -465,8 +465,11 @@ pub fn home() -> PathBuf {
 pub fn data_dir() -> PathBuf {
     home().join(".local/share/simplemaa")
 }
+pub fn config_dir() -> PathBuf {
+    home().join(".config/simplemaa")
+}
 pub fn config_path() -> PathBuf {
-    home().join(".config/simplemaa/config.json")
+    config_dir().join("config.json")
 }
 
 pub fn save(path: &Path, value: &impl Serialize) -> Result<()> {

@@ -1,4 +1,4 @@
-use crate::config::{Config, data_dir, runtime_dir};
+use crate::config::{Config, config_dir, data_dir, runtime_dir};
 use anyhow::{Context, Result, anyhow, ensure};
 use libloading::Library;
 use serde_json::Value;
@@ -36,13 +36,23 @@ struct Api {
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
+fn prepare_overrides(root: &Path) -> Result<()> {
+    let path = root.join("resource/tasks/trade.json");
+    if !path.try_exists()? {
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, include_bytes!("../assets/trade.json"))?;
+    }
+    Ok(())
+}
+
 impl Api {
     fn load(gpu: u32) -> Result<Self> {
         let dir = data_dir();
         fs::create_dir_all(&dir)?;
         let user = CString::new(dir.as_os_str().as_encoded_bytes())?;
         let runtime = runtime_dir();
-        let root = CString::new(runtime.as_os_str().as_encoded_bytes())?;
+        let overrides = config_dir();
+        prepare_overrides(&overrides).context("初始化 SimpleMAA 资源覆盖配置失败")?;
         let device = CString::new(format!("webgpu:{gpu}"))?;
         let path = runtime.join("libMaaCore.so");
         // SAFETY: all symbol types follow AsstCaller.h and strings are alive for
@@ -57,11 +67,15 @@ impl Api {
             let version = lib.get::<unsafe extern "C" fn() -> Str>(b"AsstGetVersion")?;
             ensure!(set_dir(user.as_ptr()) != 0, "无法设置 MaaCore 数据目录");
             ensure!(set_static(2, device.as_ptr()) != 0, "无法启用 WebGPU {gpu}");
-            ensure!(
-                load(root.as_ptr()) != 0,
-                "MaaCore 资源加载失败，请检查 {}",
-                runtime.join("resource").display()
-            );
+            // A second resource layer merges individual task fields with the official tasks.
+            for root in [&runtime, &overrides] {
+                let path = CString::new(root.as_os_str().as_encoded_bytes())?;
+                ensure!(
+                    load(path.as_ptr()) != 0,
+                    "MaaCore 资源加载失败，请检查 {}",
+                    root.join("resource").display()
+                );
+            }
             // v6.23.5 can return success after reverting a failed GPU session
             // to CPU. It reports the actual inference backends only in asst.log.
             let log = fs::read_to_string(dir.join("debug/asst.log"))?;
@@ -243,11 +257,29 @@ mod tests {
     use super::*;
     use crate::config::Kind::*;
     use serde_json::json;
+
+    #[test]
+    fn trade_override_only_changes_roi_and_preserves_user_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        prepare_overrides(dir.path())?;
+        let path = dir.path().join("resource/tasks/trade.json");
+        let config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(
+            config,
+            json!({"DroneAssistTrade":{"roi":[250,430,1000,120]}})
+        );
+        fs::write(&path, "{}")?;
+        prepare_overrides(dir.path())?;
+        assert_eq!(fs::read_to_string(path)?, "{}");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "loads the official runtime and prewarms GPU models without connecting"]
     fn offline_queue() -> Result<()> {
         let core = Core::new(0)?;
         println!("MaaCore {}", core.version());
+        core.append("Custom", &json!({"task_names":["DroneAssistTrade"]}))?;
         core.append("Recruit", &crate::special::Options::default().params())?;
         for task in Config::default().queues.into_iter().flat_map(|q| q.tasks) {
             match task.kind {
