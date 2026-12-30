@@ -9,6 +9,7 @@ mod reclamation;
 mod rogue;
 mod runner;
 mod settings;
+mod special;
 mod ui;
 mod update;
 
@@ -31,7 +32,7 @@ fn main() -> iced::Result {
     let pixels = image::load_from_memory(LOGO).unwrap().into_rgba8();
     let (width, height) = pixels.dimensions();
     iced::application(App::new, App::update, App::view)
-        .title("SimpleMAA  ·  一键长草")
+        .title(|app: &App| format!("SimpleMAA  ·  {}", app.page.name()))
         .default_font(Font::with_name("Noto Sans CJK SC"))
         .theme(|_: &App| {
             Theme::custom(
@@ -60,6 +61,23 @@ fn main() -> iced::Result {
         .run()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Queue,
+    Special,
+    Settings,
+}
+
+impl Page {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Queue => "一键长草",
+            Self::Special => "特殊任务",
+            Self::Settings => "设置",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Scope {
     Queue,
@@ -69,7 +87,10 @@ enum Scope {
 
 #[derive(Clone, Debug)]
 enum Message {
-    SettingsPage(bool),
+    Navigate(Page),
+    SelectTool(special::Tool),
+    RecruitOptions(special::Options),
+    Recognize,
     Profile(String),
     Address(String),
     AdbPath(String),
@@ -116,6 +137,8 @@ struct Line {
 struct App {
     logo: iced::widget::image::Handle,
     config: Config,
+    page: Page,
+    special: special::Panel,
     settings: settings::Panel,
     depot: depot::Panel,
     roster: rogue::Roster,
@@ -135,7 +158,7 @@ impl App {
         let mut app = Self::with_config(config, Items::new());
         app.reload_inventory();
         if let Err(e) = app.load_runtime() {
-            app.settings.open = true;
+            app.page = Page::Settings;
             app.push(Level::Error, format!("加载 MaaCore 目录失败 · {e:#}"));
         } else if app.config.settings.auto_update {
             app.check_update();
@@ -147,6 +170,8 @@ impl App {
         let mut app = Self {
             logo: iced::widget::image::Handle::from_bytes(LOGO),
             config,
+            page: Page::Queue,
+            special: special::Panel::default(),
             settings: settings::Panel::default(),
             depot: depot::Panel::default(),
             roster: rogue::Roster::default(),
@@ -281,13 +306,20 @@ impl App {
         let Some(run) = &self.run else {
             return false;
         };
+        let recognizing = run.operation == Operation::Recognize;
         let finished = run.worker.is_finished();
         let messages: Vec<_> = run.messages.try_iter().collect();
         let changed = finished || !messages.is_empty();
         for msg in messages {
             match msg {
                 Notice::Status(i, status) => self.config.queue_mut().tasks[i].status = status,
-                Notice::Log(l, s) => self.push(l, s),
+                Notice::Log(l, s) => {
+                    if recognizing {
+                        self.special.status.clone_from(&s);
+                    }
+                    self.push(l, s);
+                }
+                Notice::Recognized(report) => self.special.result = Some(report),
                 Notice::DepotUpdated => self.reload_inventory(),
                 Notice::Preview(img) => {
                     let (w, h) = img.dimensions();
@@ -299,7 +331,20 @@ impl App {
         if finished {
             let run = self.run.take().unwrap();
             let stopped = run.stopping();
-            match run.worker.join() {
+            let outcome = run.worker.join();
+            if recognizing {
+                self.special.error = !matches!(outcome, Ok(Ok(_)));
+                self.special.status = match &outcome {
+                    Err(_) => "公招识别线程异常退出".into(),
+                    Ok(Err(e)) => format!("{e:#}"),
+                    Ok(Ok(_)) if stopped => "已停止识别，请检查游戏中已选的标签和时长".into(),
+                    Ok(Ok(_)) => format!("{}  识别完成", Local::now().format("%H:%M:%S")),
+                };
+                if stopped || self.special.error {
+                    self.special.result = None;
+                }
+            }
+            match outcome {
                 Err(_) => {
                     for task in &mut self.config.queue_mut().tasks {
                         if task.status == Status::Running {
@@ -313,6 +358,7 @@ impl App {
                 Ok(Ok(_)) if run.operation == Operation::Screenshot => {
                     self.push(Level::Good, "连接测试完成")
                 }
+                Ok(Ok(_)) if recognizing => self.push(Level::Good, "公招识别完成，等待手动确认"),
                 Ok(Ok(0)) => self.push(Level::Good, "任务队列执行完毕"),
                 Ok(Ok(n)) => self.push(Level::Warn, format!("队列结束，有 {n} 项执行失败")),
             }
@@ -355,8 +401,15 @@ impl App {
             }
             Clear => self.logs.clear(),
             Follow(on) => self.follow = on,
-            SettingsPage(open) => {
-                self.settings.open = open;
+            Navigate(page) => {
+                self.page = page;
+                if self.follow && page != Page::Special {
+                    return operation::snap_to_end("log");
+                }
+                return Task::none();
+            }
+            SelectTool(tool) => {
+                self.special.tool = tool;
                 return Task::none();
             }
             ShowInventory(show) => {
@@ -398,8 +451,28 @@ impl App {
             ScrollQueue(y) => {
                 return operation::scroll_to("queue", operation::AbsoluteOffset { x: 0., y });
             }
-            Start(_) | TestConnection if self.settings.installed.is_none() => {
+            Start(_) | TestConnection | Recognize if self.settings.installed.is_none() => {
                 self.push(Level::Warn, "请先在设置中安装 MaaCore");
+            }
+            Recognize => {
+                if self.page != Page::Special || self.special.tool != special::Tool::Recruit {
+                    return Task::none();
+                }
+                if let Err(e) = self.special.begin() {
+                    self.push(Level::Warn, format!("{e:#}"));
+                }
+                self.push(Level::Info, "开始公招识别，等待连接…");
+                self.started = Instant::now();
+                self.run = Some(Run::begin(
+                    self.config.clone(),
+                    self.items.clone(),
+                    Operation::Recognize,
+                ));
+            }
+            RecruitOptions(options) => {
+                self.config.settings.recruit_tool = options;
+                self.save_config();
+                return Task::none();
             }
             TestConnection => {
                 self.settings.preview = None;
@@ -629,16 +702,31 @@ mod tests {
     }
 
     #[test]
+    fn special_tasks_are_separate_from_the_queue() {
+        let mut app = App::with_config(Config::default(), Items::new());
+        let queues = serde_json::to_value(&app.config.queues).unwrap();
+        let _ = app.update(Navigate(Page::Special));
+        assert_eq!(app.special.tool, special::Tool::Recruit);
+        let _ = app.view();
+        let _ = app.update(SelectTool(special::Tool::MiniGame));
+        let _ = app.view();
+        let _ = app.update(Recognize);
+        assert!(app.run.is_none());
+        let _ = app.update(Navigate(Page::Queue));
+        assert_eq!(queues, serde_json::to_value(&app.config.queues).unwrap());
+    }
+
+    #[test]
     fn settings_and_depot_edits() {
         let mut app = App::with_config(Config::default(), Items::new());
-        let _ = app.update(SettingsPage(true));
+        let _ = app.update(Navigate(Page::Settings));
         app.edit(Profile("Waydroid".into()));
         app.edit(Address("emulator-5554".into()));
         app.edit(Touch("maatouch".into()));
         app.edit(AdbLite(false));
         let _ = app.view();
         assert_eq!(app.run_config(Scope::Queue).settings.touch, "maatouch");
-        let _ = app.update(SettingsPage(false));
+        let _ = app.update(Navigate(Page::Queue));
         app.config.queue_mut().selected = 7;
         app.edit(Plan(depot::Edit::Add));
         app.edit(Plan(depot::Edit::Set(18, "id", json!("3303"))));

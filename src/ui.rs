@@ -1,8 +1,9 @@
 use crate::{
-    App, Level, Message, Scope,
+    App, Level, Message, Page, Scope,
     config::{Kind, Method, Status, game_day, is_open},
     options,
     runner::Operation,
+    special::Tool,
 };
 use Message::*;
 use iced::{
@@ -18,8 +19,8 @@ pub const INK: Color = color!(0xe7edf7);
 pub const MUTED: Color = color!(0xa3b2c7);
 pub const BASE: Color = color!(0x10151d);
 const PANEL: Color = color!(0x19212c);
-const HIGHLIGHT: Color = color!(0x223f61);
-const BOLD: Font = Font {
+pub(crate) const HIGHLIGHT: Color = color!(0x223f61);
+pub(crate) const BOLD: Font = Font {
     weight: font::Weight::Bold,
     ..Font::with_name("Noto Sans CJK SC")
 };
@@ -41,7 +42,7 @@ fn flat(label: &str, message: Option<Message>) -> Ui<'_> {
         .on_press_maybe(message)
         .into()
 }
-fn title(label: &str) -> Ui<'_> {
+pub(crate) fn title(label: &str) -> Ui<'_> {
     text(label).size(17).font(BOLD).into()
 }
 fn badge<'a>(s: impl Into<String>) -> Ui<'a> {
@@ -60,10 +61,10 @@ impl App {
         let header = container(self.header())
             .padding([14, 22])
             .style(|_| container::background(PANEL));
-        let panels = if self.settings.open {
-            row![self.settings_view(), self.log_view()]
-        } else {
-            row![self.queue(), self.editor(), self.log_view()]
+        let panels = match self.page {
+            Page::Queue => row![self.queue(), self.editor(), self.log_view()],
+            Page::Special => row![self.special.sidebar(), self.special_view()],
+            Page::Settings => row![self.settings_view(), self.log_view()],
         };
         let body = panels.spacing(12).height(Fill).padding(14);
         let page = container(column![header, body]).style(|_| container::background(BASE));
@@ -76,10 +77,10 @@ impl App {
 
     fn header(&self) -> Ui<'_> {
         let mark = iced::widget::image(self.logo.clone()).width(42).height(42);
-        let tab = |name: &'static str, open| {
-            let active = self.settings.open == open;
+        let tab = |page: Page| {
+            let active = self.page == page;
             button(
-                text(name)
+                text(page.name())
                     .font(BOLD)
                     .size(16)
                     .color(if active { BLUE } else { MUTED }),
@@ -93,14 +94,37 @@ impl App {
                 style.border = iced::border::rounded(7);
                 style
             })
-            .on_press(SettingsPage(open))
+            .on_press(Navigate(page))
         };
         let (status, action) = match &self.run {
-            None if self.settings.open => (
-                "设置自动保存".into(),
+            None if self.page == Page::Special && self.special.tool == Tool::Recruit => (
+                if self.settings.installed.is_some() {
+                    "不刷新标签，需手动确认招募".into()
+                } else {
+                    "请先在设置中安装 MaaCore".into()
+                },
+                button(
+                    text(if self.special.result.is_some() {
+                        "识别下一组"
+                    } else {
+                        "开始识别"
+                    })
+                    .font(BOLD)
+                    .size(15)
+                    .center()
+                    .width(Fill),
+                )
+                .on_press_maybe(self.settings.installed.is_some().then_some(Recognize)),
+            ),
+            None if self.page != Page::Queue => (
+                if self.page == Page::Settings {
+                    "设置自动保存".into()
+                } else {
+                    String::new()
+                },
                 button(text("返回队列").font(BOLD).size(15).center().width(Fill))
                     .style(button::secondary)
-                    .on_press(SettingsPage(false)),
+                    .on_press(Navigate(Page::Queue)),
             ),
             None => (
                 format!(
@@ -123,10 +147,10 @@ impl App {
                     .find(|task| task.status == Status::Running)
                     .map(|task| task.title())
                     .unwrap_or_else(|| {
-                        if r.operation == Operation::Screenshot {
-                            "测试连接"
-                        } else {
-                            "正在连接"
+                        match r.operation {
+                            Operation::Screenshot => "测试连接",
+                            Operation::Recognize => "公招识别",
+                            Operation::Queue => "正在连接",
                         }
                         .to_owned()
                     });
@@ -137,6 +161,8 @@ impl App {
                             "立即停止"
                         } else if r.stopping() {
                             "正在停止…"
+                        } else if r.operation == Operation::Recognize {
+                            "停止识别"
                         } else if r.operation == Operation::Screenshot {
                             "停止测试"
                         } else {
@@ -158,8 +184,9 @@ impl App {
             space().width(6),
             rule::vertical(1),
             space().width(6),
-            tab("一键长草", false),
-            tab("设置", true),
+            tab(Page::Queue),
+            tab(Page::Special),
+            tab(Page::Settings),
             space().width(Fill),
             text(status).color(MUTED).size(14),
             space().width(4),

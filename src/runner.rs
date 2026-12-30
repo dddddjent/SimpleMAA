@@ -2,6 +2,7 @@ use crate::{
     config::{Config, Kind, Method, Status, Task, data_dir, game_day, is_open, save, stage_label},
     core::Core,
     log::{Level, Shopping, format_event},
+    special::Recognition,
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Datelike, NaiveDate};
@@ -22,6 +23,7 @@ pub enum Notice {
     Log(Level, String),
     Status(usize, Status),
     Preview(image::RgbaImage),
+    Recognized(Box<Recognition>),
     DepotUpdated,
 }
 
@@ -29,11 +31,13 @@ pub enum Notice {
 pub enum Operation {
     Queue,
     Screenshot,
+    Recognize,
 }
 
 enum WaitFor<'a> {
     Connect,
     Screenshot,
+    Recognize,
     Task(&'a str),
 }
 
@@ -195,12 +199,24 @@ impl Runner {
         if !self.wait(WaitFor::Connect)? {
             return Ok(0);
         }
-        if operation == Operation::Screenshot {
-            self.core.request_screenshot()?;
-            if self.wait(WaitFor::Screenshot)? {
-                self.tx.send(Notice::Preview(self.core.screenshot()?))?;
+        match operation {
+            Operation::Screenshot => {
+                self.core.request_screenshot()?;
+                if self.wait(WaitFor::Screenshot)? {
+                    self.tx.send(Notice::Preview(self.core.screenshot()?))?;
+                }
+                return Ok(0);
             }
-            return Ok(0);
+            Operation::Recognize => {
+                if !self.cancelled() {
+                    self.core
+                        .append("Recruit", &cfg.settings.recruit_tool.params())?;
+                    self.core.start()?;
+                    self.wait(WaitFor::Recognize)?;
+                }
+                return Ok(0);
+            }
+            Operation::Queue => {}
         }
         let mut failures = 0;
         for (i, task) in cfg.enabled_tasks() {
@@ -320,6 +336,8 @@ impl Runner {
         let mut success = false;
         let mut skipped = false;
         let mut snapshot = None;
+        let mut report = None;
+        let recognizing = matches!(kind, WaitFor::Recognize);
         let mut shopping = Shopping::default();
         let mut announced = false;
         loop {
@@ -353,10 +371,15 @@ impl Runner {
                 self.log(level, line);
             } else if msg == 10002 && skipped {
                 self.log(Level::Detail, "剿灭流程结束 · 已跳过");
-            } else if let Some((level, line)) = format_event(msg, &v) {
+            } else if let Some((level, line)) =
+                format_event(msg, &v, recognizing.then_some("公招识别"))
+            {
                 self.log(level, line);
             }
             let d = &v["details"];
+            if recognizing && msg == 20003 {
+                Recognition::event(&mut report, v["what"].as_str().unwrap_or_default(), d)?;
+            }
             match msg {
                 0 | 1 => bail!("MaaCore 发生内部错误"),
                 2 if v["what"] == "ResolutionChanged" => bail!("设备分辨率发生变化，请重新连接"),
@@ -397,7 +420,7 @@ impl Runner {
                     }
                     _ => {}
                 },
-                3 if matches!(kind, WaitFor::Task(_)) => break,
+                3 if matches!(kind, WaitFor::Task(_) | WaitFor::Recognize) => break,
                 _ => {}
             }
         }
@@ -407,6 +430,14 @@ impl Runner {
                 return Ok(false);
             }
             thread::sleep(Duration::from_millis(20));
+        }
+        if recognizing {
+            ensure!(
+                success,
+                "公招识别失败，请打开显示五个职业需求标签的界面后重试"
+            );
+            let result = report.context("未识别到完整的公招标签，请确认五个标签都在画面内")?;
+            self.tx.send(Notice::Recognized(Box::new(result)))?;
         }
         if let WaitFor::Task(name @ ("Depot" | "OperBox")) = kind
             && success
@@ -564,7 +595,9 @@ mod tests {
             let mut complete = 0;
             loop {
                 match run.messages.recv_timeout(Duration::from_secs(30)) {
-                    Ok(Notice::Preview(_) | Notice::DepotUpdated) => panic!("空任务不产生识别结果"),
+                    Ok(Notice::Preview(_) | Notice::DepotUpdated | Notice::Recognized(_)) => {
+                        panic!("空任务不产生识别结果")
+                    }
                     Ok(Notice::Status(i, status)) => statuses.push((i, status)),
                     Ok(Notice::Log(_, line)) => {
                         println!("{line}");

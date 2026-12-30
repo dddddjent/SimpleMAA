@@ -6,7 +6,6 @@ use std::{fs, sync::Arc};
 
 #[derive(Default)]
 pub struct Panel {
-    pub open: bool,
     pub profiles: Vec<String>,
     pub preview: Option<image::Handle>,
     pub installed: Option<update::Installed>,
@@ -19,7 +18,7 @@ impl App {
     pub fn load_runtime(&mut self) -> Result<()> {
         let root = runtime_dir();
         let Some(installation) = update::activate(&root)? else {
-            self.settings.open = true;
+            self.page = crate::Page::Settings;
             self.push(Level::Info, "首次使用，请先下载 MaaCore 和资源");
             return Ok(());
         };

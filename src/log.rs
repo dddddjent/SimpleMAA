@@ -381,10 +381,10 @@ impl Shopping {
     }
 }
 
-pub fn format_event(id: i32, v: &Value) -> Option<Line> {
+pub fn format_event(id: i32, v: &Value, label: Option<&str>) -> Option<Line> {
     let what = v["what"].as_str().unwrap_or_default();
     let d = &v["details"];
-    let chain = || task_name(v["taskchain"].as_str().unwrap_or_default());
+    let chain = || label.unwrap_or_else(|| task_name(v["taskchain"].as_str().unwrap_or_default()));
     let (level, mut message) = match id {
         0 => (Error, "MaaCore 内部错误".into()),
         1 => (Error, format!("MaaCore 初始化失败 {what}")),
@@ -466,17 +466,17 @@ mod tests {
     fn log_exploration_and_construction() {
         let event = json!({"details":{"task":"StartExplore","exec_times":5,"max_times":999999}});
         assert_eq!(
-            format_event(20001, &event).unwrap().1,
+            format_event(20001, &event, None).unwrap().1,
             "开始探索 · 5 / 999999"
         );
         let event = json!({"what":"RoguelikeSettlement","details":{"game_pass":true,"score":677,"floor":5}});
         assert_eq!(
-            format_event(20003, &event),
+            format_event(20003, &event, None),
             Some((Good, "肉鸽通关 · 第 5 层 · 得分 677".into()))
         );
         let event = json!({"details":{"task":"RelaunchAnchor@RA@RA1-FinishConstruction"}});
         assert_eq!(
-            format_event(20002, &event).unwrap().1,
+            format_event(20002, &event, None).unwrap().1,
             "RA-1 · 本轮建设完成"
         );
     }
@@ -488,7 +488,7 @@ mod tests {
             "stats":[{"itemName":"采购凭证","quantity":147,"addQuantity":126}],
             "annihilation_weekly_process":[900,1800]
         }});
-        let (level, text) = format_event(20003, &event).unwrap();
+        let (level, text) = format_event(20003, &event, None).unwrap();
         assert_eq!(level, Good);
         for expected in ["AP-5", "采购凭证 × 147  (+126)", "6 次", "900 / 1800"] {
             assert!(text.contains(expected));
@@ -498,12 +498,12 @@ mod tests {
     #[test]
     fn reports_core_error_without_spurious_queue_completion() {
         let error = json!({"taskchain":"Fight","details":{"error":"GpuDeviceRemoved"}});
-        let (level, message) = format_event(10000, &error).unwrap();
+        let (level, message) = format_event(10000, &error, None).unwrap();
         assert_eq!(level, Error);
         assert!(message.contains("GpuDeviceRemoved"));
-        assert_eq!(format_event(3, &error), None);
+        assert_eq!(format_event(3, &error, None), None);
         assert_eq!(
-            format_event(20001, &json!({"details":{"task":"LoadingIcon"}})),
+            format_event(20001, &json!({"details":{"task":"LoadingIcon"}}), None),
             None
         );
     }
@@ -517,7 +517,7 @@ mod tests {
                 json!({"taskchain":"Mall", "details":{"task":format!("CreditShop-{task}")}});
             if let Some(line) = shop
                 .event(20002, &event)
-                .or_else(|| format_event(20002, &event))
+                .or_else(|| format_event(20002, &event, None))
             {
                 messages.push(line);
             }
@@ -533,15 +533,24 @@ mod tests {
 
     #[test]
     fn recruit_and_infrast() {
+        let start = json!({"taskchain":"Recruit"});
+        assert_eq!(
+            format_event(10001, &start, Some("公招识别")),
+            Some((Info, "任务开始 · 公招识别".into()))
+        );
+        assert_eq!(
+            format_event(10001, &start, None),
+            Some((Info, "任务开始 · 自动公招".into()))
+        );
         let tags =
             json!({"what":"RecruitResult","details":{"level":5,"result":[{"tags":["资深干员"]}]}});
         assert_eq!(
-            format_event(20003, &tags),
+            format_event(20003, &tags, None),
             Some((Warn, "最佳组合保底 5 星  资深干员".into()))
         );
         let room = json!({"what":"EnterFacility","details":{"facility":"Mfg","index":1}});
         assert_eq!(
-            format_event(20003, &room),
+            format_event(20003, &room, None),
             Some((Info, "进入 制造站 02".into()))
         );
     }

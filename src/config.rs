@@ -346,6 +346,8 @@ pub struct Settings {
     pub touch: String,
     pub adb_lite: bool,
     pub auto_update: bool,
+    #[serde(default)]
+    pub recruit_tool: crate::special::Options,
 }
 
 impl Default for Settings {
@@ -355,6 +357,7 @@ impl Default for Settings {
             touch: "adb".into(),
             adb_lite: false,
             auto_update: true,
+            recruit_tool: crate::special::Options::default(),
         }
     }
 }

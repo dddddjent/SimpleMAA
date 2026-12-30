@@ -248,6 +248,7 @@ mod tests {
     fn offline_queue() -> Result<()> {
         let core = Core::new(0)?;
         println!("MaaCore {}", core.version());
+        core.append("Recruit", &crate::special::Options::default().params())?;
         for task in Config::default().queues.into_iter().flat_map(|q| q.tasks) {
             match task.kind {
                 Spacer => continue,
