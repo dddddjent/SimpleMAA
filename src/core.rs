@@ -37,10 +37,17 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
 fn prepare_overrides(root: &Path) -> Result<()> {
-    let path = root.join("resource/tasks/trade.json");
-    if !path.try_exists()? {
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(&path, include_bytes!("../assets/trade.json"))?;
+    let tasks = root.join("resource/tasks");
+    fs::create_dir_all(&tasks)?;
+    for (name, contents) in [
+        ("trade.json", include_str!("../assets/trade.json")),
+        ("assistant.json", include_str!("../assets/assistant.json")),
+        ("blackflow.json", include_str!("../assets/blackflow.json")),
+    ] {
+        let path = tasks.join(name);
+        if !path.try_exists()? {
+            fs::write(path, contents)?;
+        }
     }
     Ok(())
 }
@@ -271,6 +278,50 @@ mod tests {
         fs::write(&path, "{}")?;
         prepare_overrides(dir.path())?;
         assert_eq!(fs::read_to_string(path)?, "{}");
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_waits_for_report_only_on_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tasks = dir.path().join("resource/tasks");
+        fs::create_dir_all(&tasks)?;
+        fs::write(tasks.join("trade.json"), "{}")?;
+        prepare_overrides(dir.path())?;
+        let path = tasks.join("assistant.json");
+        let config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(config.as_object().unwrap().len(), 2);
+        let report = &config["SimpleMAAAssistantReport"];
+        assert_eq!(
+            config["InfrastAssistantEnter"]["next"],
+            json!(["SimpleMAAAssistantReport"])
+        );
+        assert_eq!(report["algorithm"], "OcrDetect");
+        assert_eq!(report["next"], json!(["InfrastAssistantFlag"]));
+        assert_eq!(fs::read_to_string(tasks.join("trade.json"))?, "{}");
+        fs::write(&path, "{}")?;
+        prepare_overrides(dir.path())?;
+        assert_eq!(fs::read_to_string(path)?, "{}");
+        Ok(())
+    }
+
+    #[test]
+    fn blackflow_drops_recognize_delayed_recruitment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        prepare_overrides(dir.path())?;
+        let path = dir.path().join("resource/tasks/blackflow.json");
+        let config: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let next = config["BlackFlow@Roguelike@DropsFlag_default"]["next"]
+            .as_array()
+            .unwrap();
+        for task in [
+            "GetDrops#next",
+            "Stages#next",
+            "RecruitOther",
+            "ChooseOperFlag",
+        ] {
+            assert!(next.contains(&json!(format!("BlackFlow@Roguelike@{task}"))));
+        }
         Ok(())
     }
 

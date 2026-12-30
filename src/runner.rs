@@ -559,6 +559,30 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Waydroid at the control center, opens the first assistant list without confirming"]
+    fn waydroid_assistant_entry() -> Result<()> {
+        let cfg = Config::load(&crate::config::config_path())?;
+        let (tx, _messages) = mpsc::channel();
+        let mut runner = Runner {
+            core: Core::new(cfg.gpu)?,
+            tx,
+            stop: Arc::new(Mutex::new(StopState::Running)),
+            items: Arc::new(Items::new()),
+            inventory: BTreeMap::new(),
+            outcome: Status::Skipped,
+        };
+        runner.core.connect(&cfg)?;
+        assert!(runner.wait(WaitFor::Connect)?);
+        for task in ["InfrastAssistantChangeTask", "InfrastAssistantChangeEntry1"] {
+            assert!(
+                runner.native("Custom", &json!({"task_names":[task]}))?,
+                "{task}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires Waydroid and reads a screenshot without input"]
     fn waydroid_screenshot() -> Result<()> {
         let mut config = Config::default();

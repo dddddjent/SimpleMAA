@@ -1,0 +1,15 @@
+{
+  "BlackFlow@Roguelike@DropsFlag_default": {
+    "next": [
+      "BlackFlow@Roguelike@GetDrops#next",
+      "BlackFlow@Roguelike@GetDropCompleted",
+      "BlackFlow@Roguelike@GetDropLeave",
+      "BlackFlow@Roguelike@Stages#next",
+      "BlackFlow@Roguelike@StageEncounterSpecialClose",
+      "BlackFlow@Roguelike@StageTraderLeave",
+      "BlackFlow@Roguelike@CloseEvent",
+      "BlackFlow@Roguelike@RecruitOther",
+      "BlackFlow@Roguelike@ChooseOperFlag"
+    ]
+  }
+}

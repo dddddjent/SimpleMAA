@@ -1,0 +1,11 @@
+{
+  "InfrastAssistantEnter": {
+    "next": ["SimpleMAAAssistantReport"]
+  },
+  "SimpleMAAAssistantReport": {
+    "algorithm": "OcrDetect",
+    "text": ["制造站", "贸易站", "副手信赖"],
+    "roi": [900, 75, 140, 570],
+    "next": ["InfrastAssistantFlag"]
+  }
+}
