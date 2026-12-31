@@ -1,7 +1,9 @@
 use crate::{
     config::{Config, Kind, Method, Status, Task, data_dir, game_day, is_open, save, stage_label},
     core::Core,
-    log::{Level, Shopping, format_event},
+    log::{Level, Shopping, format_event, is_mastery_selection},
+    mechanist::{self, Report},
+    rogue::settlement::Settlement,
     special::Recognition,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +27,7 @@ pub enum Notice {
     Preview(image::RgbaImage),
     Recognized(Box<Recognition>),
     DepotUpdated,
+    Mechanist(mechanist::Overview),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +42,7 @@ enum WaitFor<'a> {
     Screenshot,
     Recognize,
     Task(&'a str),
+    Training(&'static str, &'a mut Report),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +61,9 @@ impl StopState {
 
     fn begin_task(&mut self, task: &Task) {
         if !self.requested() {
-            *self = if task.kind == Kind::Roguelike && task.params["delay_abort"] == true {
+            *self = if matches!(task.kind, Kind::Roguelike | Kind::Mechanist)
+                && task.params["delay_abort"] == true
+            {
                 Self::Watching
             } else {
                 Self::Running
@@ -238,6 +244,9 @@ impl Runner {
             self.tx.send(Notice::Status(i, status))?;
             result.with_context(|| task.title())?;
             failures += usize::from(status == Status::Failed);
+            if status == Status::Review {
+                break;
+            }
         }
         Ok(failures)
     }
@@ -250,6 +259,7 @@ impl Runner {
                 self.log(Level::Detail, "没有干员培养计划，跳过")
             }
             Kind::DepotMaintain => self.replenish(p)?,
+            Kind::Mechanist => self.train_mechanist(task)?,
             Kind::UserDataUpdate => {
                 for (key, name, what) in
                     [("oper_box", "OperBox", "干员"), ("depot", "Depot", "仓库")]
@@ -321,24 +331,130 @@ impl Runner {
         Ok(())
     }
 
+    fn train_mechanist(&mut self, task: &Task) -> Result<()> {
+        let p = &task.params;
+        let limit = p["runs"].as_u64().unwrap();
+        let entry = if let Some(reset) = mechanist::reset_params(p) {
+            self.log(
+                Level::Info,
+                "机械师培养 · 使用普通肉鸽入口，重置黑流树海旧局",
+            );
+            if !self.native("Roguelike", &reset)? {
+                ensure!(self.cancelled(), "黑流树海重置失败，已停止培养");
+                return Ok(());
+            }
+            "SimpleMAAMechanistEnter"
+        } else {
+            "SimpleMAAMechanistCheck"
+        };
+        let check = json!({"task_names":[entry]});
+        let mut count = 0;
+        let mut explored = false;
+        let mut report = Report::default();
+        for round in 0..=limit {
+            if !self.dispatch(
+                "Custom",
+                &check,
+                WaitFor::Training("检查机械师培训进度", &mut report),
+            )? {
+                ensure!(self.cancelled(), "未能进入黑流树海并读取特勤干员培训总览");
+                return Ok(());
+            }
+            let info = report.overview()?;
+            self.tx.send(Notice::Mechanist(info))?;
+            self.log(Level::Info, format!("机械师 · {}", info.description()));
+            if round > 0 {
+                // 探索条件可能先于晋升或模组所需的等级达成。
+                explored |= report.evaluate(p, &mut count)?;
+                if let Some(progress) = mechanist::progress(p, count) {
+                    self.log(Level::Info, progress);
+                }
+            }
+            let done = info.check(p)?;
+            if let Some(message) = done {
+                self.log(Level::Good, message);
+            } else if let Some(reason) = info
+                .review(p, explored)
+                .or_else(|| (round == limit).then_some("已到局数上限，尚未确认达标"))
+            {
+                self.outcome = Status::Review;
+                self.log(
+                    Level::Warn,
+                    format!("机械师 · {} · {reason}", mechanist::summary(p)),
+                );
+                return Ok(());
+            } else if explored {
+                self.log(Level::Info, "本次探索条件已满足，继续练到目标等级");
+            }
+            if !self.dispatch(
+                "Custom",
+                &json!({"task_names":["SimpleMAAMechanistReturn"]}),
+                WaitFor::Training("返回黑流树海", &mut report),
+            )? {
+                ensure!(self.cancelled(), "未能从培训总览返回黑流树海");
+                return Ok(());
+            }
+            if done.is_some() {
+                return Ok(());
+            }
+            let native = task.native_params();
+            self.log(
+                Level::Info,
+                format!(
+                    "机械师 · {} · 第 {} / {limit} 局 · N{} · {} · {}",
+                    mechanist::summary(p),
+                    round + 1,
+                    native["difficulty"],
+                    native["squad"].as_str().unwrap(),
+                    native["roles"].as_str().unwrap()
+                ),
+            );
+            self.stop.lock().unwrap().begin_task(task);
+            report = Report::default();
+            if !self.dispatch(
+                "Roguelike",
+                &native,
+                WaitFor::Training("黑流树海探索", &mut report),
+            )? {
+                ensure!(self.cancelled(), "本局探索异常结束，已停止机械师培养");
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     fn native(&mut self, name: &str, params: &Value) -> Result<bool> {
+        self.dispatch(name, params, WaitFor::Task(name))
+    }
+
+    fn dispatch(&mut self, name: &str, params: &Value, kind: WaitFor<'_>) -> Result<bool> {
         if self.cancelled() {
             return Ok(false);
         }
         self.core.append(name, params)?;
         self.core.start()?;
-        self.wait(WaitFor::Task(name))
+        self.wait(kind)
     }
 
     // Connection ends on AsyncCallInfo. Each native task ends on AllTasksCompleted
     // followed by the core becoming idle, after its inter-task delay.
-    fn wait(&mut self, kind: WaitFor<'_>) -> Result<bool> {
+    fn wait(&mut self, mut kind: WaitFor<'_>) -> Result<bool> {
         let mut success = false;
         let mut skipped = false;
+        let mut strategy_failure = None;
+        let mut blackflow = false;
+        let mut settlement = Settlement::default();
+        let mut settlement_check = None;
         let mut snapshot = None;
         let mut report = None;
         let recognizing = matches!(kind, WaitFor::Recognize);
+        let label = match kind {
+            WaitFor::Recognize => Some("公招识别"),
+            WaitFor::Training(name, _) => Some(name),
+            _ => None,
+        };
         let mut shopping = Shopping::default();
+        let mut progress = OperProgress::default();
         let mut announced = false;
         loop {
             // Never hold the UI's stop lock across a blocking MaaCore call.
@@ -360,20 +476,47 @@ impl Runner {
             }
             let (msg, raw) = match self.core.events.recv_timeout(Duration::from_millis(60)) {
                 Ok(event) => event,
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => {
+                    // 结算插件正在等第二页，只读它的缓存帧，不另起截图或任务。
+                    if settlement_check.is_some_and(|at| Instant::now() >= at) {
+                        if let Some((x, y, action)) =
+                            settlement.next_click(&self.core.screenshot()?)
+                        {
+                            self.core.request_click(x, y)?;
+                            self.log(Level::Info, format!("黑流树海 · {action}"));
+                        }
+                        settlement_check = (!matches!(settlement, Settlement::Confirmed))
+                            .then(|| Instant::now() + Duration::from_millis(500));
+                    }
+                    continue;
+                }
                 Err(e) => return Err(e.into()),
             };
             let v: Value = serde_json::from_str(&raw)?;
+            if let WaitFor::Training(_, report) = &mut kind {
+                report.event(msg, &v);
+            }
             if matches!(msg, 20003 | 3) {
                 self.stop.lock().unwrap().event(msg, &v["what"]);
             }
-            if let Some((level, line)) = shopping.event(msg, &v) {
+            // TaskChainCompleted can follow a failed plan or a BlackFlow stop_run.
+            if msg == 10002
+                && let Some(reason) = &strategy_failure
+            {
+                self.log(Level::Error, format!("黑流树海提前停止 · {reason}"));
+            } else if msg == 10002
+                && v["taskchain"] == "Roguelike"
+                && let WaitFor::Training(_, report) = &kind
+                && !report.has_settlement()
+            {
+                self.log(Level::Warn, "黑流树海探索结束，MaaCore 未返回本局结算统计");
+            } else if let Some((level, line)) =
+                progress.event(msg, &v).or_else(|| shopping.event(msg, &v))
+            {
                 self.log(level, line);
             } else if msg == 10002 && skipped {
                 self.log(Level::Detail, "剿灭流程结束 · 已跳过");
-            } else if let Some((level, line)) =
-                format_event(msg, &v, recognizing.then_some("公招识别"))
-            {
+            } else if let Some((level, line)) = format_event(msg, &v, label) {
                 self.log(level, line);
             }
             let d = &v["details"];
@@ -392,10 +535,38 @@ impl Runner {
                     self.log(Level::Good, format!("截图成功 · {} ms", d["cost"]));
                     return Ok(true);
                 }
+                4 if blackflow && v["what"] == "Click" => {
+                    ensure!(d["ret"] == true, "黑流树海结算点击失败");
+                }
                 10000 if !d["error"].is_null() => bail!("MaaCore 异常  {}", d["error"]),
-                10002 => success = true,
+                10002 => success = strategy_failure.is_none(),
                 10004 => bail!("MaaCore 已停止本次任务"),
+                20000 if is_mastery_selection(&v) => {
+                    // Read the last recognition frame before the next task navigates away.
+                    let path = data_dir().join("debug/mastery.png");
+                    let saved = self
+                        .core
+                        .screenshot()
+                        .and_then(|frame| Ok(frame.save(&path)?));
+                    match saved {
+                        Ok(()) => {
+                            self.log(Level::Detail, format!("专精失败截图 · {}", path.display()))
+                        }
+                        Err(e) => self.log(Level::Warn, format!("保存专精失败截图出错 · {e}")),
+                    }
+                }
+                20001 if blackflow && v["subtask"] == "RoguelikeSettlementTask" => {
+                    // MaaCore 等 2 秒点击，6 秒后才开始截图。留出首帧刷新时间，避免点到旧缓存。
+                    settlement = Settlement::default();
+                    settlement_check = Some(Instant::now() + Duration::from_secs(9));
+                }
+                20000 | 20002 if v["subtask"] == "RoguelikeSettlementTask" => {
+                    settlement_check = None
+                }
                 20003 => match v["what"].as_str() {
+                    Some("RoguelikeSettlement") => settlement_check = None,
+                    Some("BlackFlowStrategyStarted") => blackflow = true,
+                    Some("BlackFlowStrategyResult") => strategy_failure = blackflow_failure(d),
                     Some("AnnihilationEntryNotFound") => skipped = true,
                     Some("DepotInfo") if d["done"] == true => {
                         let data: Value =
@@ -420,7 +591,13 @@ impl Runner {
                     }
                     _ => {}
                 },
-                3 if matches!(kind, WaitFor::Task(_) | WaitFor::Recognize) => break,
+                3 if matches!(
+                    kind,
+                    WaitFor::Task(_) | WaitFor::Training(..) | WaitFor::Recognize
+                ) =>
+                {
+                    break;
+                }
                 _ => {}
             }
         }
@@ -430,6 +607,9 @@ impl Runner {
                 return Ok(false);
             }
             thread::sleep(Duration::from_millis(20));
+        }
+        if matches!(kind, WaitFor::Task("OperProgress")) {
+            success &= progress.result()?;
         }
         if recognizing {
             ensure!(
@@ -459,6 +639,69 @@ impl Runner {
     }
 }
 
+#[derive(Default)]
+struct OperProgress {
+    failed: bool,
+    navigation_failed: bool,
+    pending_navigation_error: bool,
+}
+
+impl OperProgress {
+    fn event(&mut self, msg: i32, v: &Value) -> Option<(Level, String)> {
+        if v["taskchain"] != "OperProgress" {
+            return None;
+        }
+        let d = &v["details"];
+        match (msg, v["what"].as_str()) {
+            (20003, Some("MaterialSynthesisFailed")) if d["result"] == "navigation_failed" => {
+                self.navigation_failed = true;
+                self.pending_navigation_error = true;
+            }
+            (20003, Some("OperProgressDetail")) => {
+                self.failed |= d["result"] == "Failed";
+                // MaaCore reports a workshop navigation error as a shortage on this plan.
+                if std::mem::take(&mut self.pending_navigation_error)
+                    && d["result"] == "Failed"
+                    && d["result_detail"] == "ResourceInsufficient"
+                {
+                    let name = d["name"].as_str()?;
+                    return Some((Level::Error, format!("{name} 培养失败 · 加工站导航失败")));
+                }
+            }
+            (20003, Some("OperProgressSummary")) => {
+                self.failed |= d["failed"].as_u64()? > 0;
+            }
+            (10002, _) if self.failed || self.navigation_failed => {
+                return Some((Level::Error, "干员培养结束 · 有计划失败".into()));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn result(&self) -> Result<bool> {
+        ensure!(
+            !self.navigation_failed,
+            "加工站导航失败，已停止队列。请核对加工结果后再试"
+        );
+        Ok(!self.failed)
+    }
+}
+
+fn blackflow_failure(details: &Value) -> Option<String> {
+    if details["next_action"] != "stop_run" || details["succeeded"] != false {
+        return None;
+    }
+    Some(match details["outcome"].as_str() {
+        Some("state_machine_dead_end") => "当前步骤无法继续".into(),
+        Some("map_recovery_exhausted") => "无法返回探索地图".into(),
+        _ => details["termination_reason"]
+            .as_str()
+            .unwrap_or("策略执行失败")
+            .into(),
+    })
+}
+
 fn aggregate(previous: Status, success: bool) -> Status {
     if success && previous != Status::Failed {
         Status::Completed
@@ -485,6 +728,8 @@ mod tests {
             (Kind::Fight, true),
             (Kind::Roguelike, false),
             (Kind::Roguelike, true),
+            (Kind::Mechanist, false),
+            (Kind::Mechanist, true),
         ] {
             let mut task = Task::new(kind);
             task.params["delay_abort"] = json!(enabled);
@@ -493,7 +738,7 @@ mod tests {
             state.event(20003, &json!("StageInfo"));
             state.request(Instant::now());
             assert!(state.requested());
-            if kind == Kind::Roguelike && enabled {
+            if matches!(kind, Kind::Roguelike | Kind::Mechanist) && enabled {
                 assert!(matches!(state, StopState::Waiting(_)));
                 state.event(20003, &json!("RoguelikeCombatEnd"));
             }
@@ -619,7 +864,12 @@ mod tests {
             let mut complete = 0;
             loop {
                 match run.messages.recv_timeout(Duration::from_secs(30)) {
-                    Ok(Notice::Preview(_) | Notice::DepotUpdated | Notice::Recognized(_)) => {
+                    Ok(
+                        Notice::Preview(_)
+                        | Notice::DepotUpdated
+                        | Notice::Recognized(_)
+                        | Notice::Mechanist(_),
+                    ) => {
                         panic!("空任务不产生识别结果")
                     }
                     Ok(Notice::Status(i, status)) => statuses.push((i, status)),
@@ -653,6 +903,68 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn workshop_navigation_error_stops_queue_and_explains_only_the_affected_plan() {
+        let mut progress = OperProgress::default();
+        let error = json!({"taskchain":"OperProgress","what":"MaterialSynthesisFailed",
+            "details":{"result":"navigation_failed"}});
+        let detail = json!({"taskchain":"OperProgress","what":"OperProgressDetail",
+            "details":{"name":"塔露拉","result":"Failed","result_detail":"ResourceInsufficient"}});
+        progress.event(20003, &error);
+        assert_eq!(
+            progress.event(20003, &detail),
+            Some((Level::Error, "塔露拉 培养失败 · 加工站导航失败".into()))
+        );
+        // A later shortage has its own cause.
+        assert_eq!(progress.event(20003, &detail), None);
+        assert_eq!(
+            format_event(20003, &detail, None),
+            Some((Level::Error, "塔露拉 培养失败 · 材料不足".into()))
+        );
+        let summary = json!({"taskchain":"OperProgress","what":"OperProgressSummary",
+            "details":{"failed":2,"skipped":0,"success":0}});
+        progress.event(20003, &summary);
+        let completed = json!({"taskchain":"OperProgress"});
+        assert_eq!(progress.event(10002, &completed).unwrap().0, Level::Error);
+        assert!(progress.result().is_err());
+    }
+
+    #[test]
+    fn progress_summary_controls_row_status_after_chain_completion() -> Result<()> {
+        for (failed, status, expected) in [
+            (0, Status::Completed, Level::Good),
+            (1, Status::Failed, Level::Error),
+        ] {
+            let mut progress = OperProgress::default();
+            let summary = json!({"taskchain":"OperProgress","what":"OperProgressSummary",
+                "details":{"failed":failed,"skipped":0,"success":1}});
+            progress.event(20003, &summary);
+            let completed = json!({"taskchain":"OperProgress"});
+            let (level, _) = progress
+                .event(10002, &completed)
+                .or_else(|| format_event(10002, &completed, None))
+                .unwrap();
+            assert_eq!(level, expected);
+            assert_eq!(aggregate(Status::Skipped, progress.result()?), status);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blackflow_only_fails_the_queue_row_for_a_terminal_failure() {
+        let mut result = json!({
+            "succeeded":false,
+            "next_action":"stop_run",
+            "outcome":"state_machine_dead_end"
+        });
+        assert!(blackflow_failure(&result).is_some());
+        result["next_action"] = json!("restart_current_run");
+        assert!(blackflow_failure(&result).is_none());
+        result["next_action"] = json!("stop_run");
+        result["succeeded"] = json!(true);
+        assert!(blackflow_failure(&result).is_none());
     }
 
     #[test]

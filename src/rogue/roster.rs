@@ -78,7 +78,7 @@ impl Roster {
         Ok(())
     }
 
-    pub fn view<'a>(&'a self, p: &'a Value, key: &'static str) -> Ui<'a> {
+    pub fn view<'a>(&'a self, p: &Value, key: &'static str) -> Ui<'a> {
         let list = p[key].as_array().unwrap();
         let choices = &self.choices[usize::from(key == PREPARE)];
         let mut form = column![].spacing(6);
@@ -108,13 +108,14 @@ impl Roster {
                 .align_y(Center)
                 .spacing(7);
             if let Some(op) = op {
+                let entries = list.clone();
                 let support = checkbox(op["use_support"] == true)
                     .label("助战")
                     .size(16)
                     .spacing(4)
                     .text_size(13)
                     .on_toggle(move |on| {
-                        let mut next = list.clone();
+                        let mut next = entries.clone();
                         next[i]["use_support"] = Value::Bool(on);
                         Message::Param(key, Value::Array(next))
                     });

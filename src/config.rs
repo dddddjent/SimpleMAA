@@ -94,12 +94,13 @@ pub enum Kind {
     Award,
     UserDataUpdate,
     Roguelike,
+    Mechanist,
     Reclamation,
 }
 use Kind::*;
 
 impl Kind {
-    pub const ALL: [Kind; 12] = [
+    pub const ALL: [Kind; 13] = [
         Spacer,
         StartUp,
         Infrast,
@@ -111,6 +112,7 @@ impl Kind {
         Award,
         UserDataUpdate,
         Roguelike,
+        Mechanist,
         Reclamation,
     ];
     pub fn label(self) -> &'static str {
@@ -126,6 +128,7 @@ impl Kind {
             Award => "领取奖励",
             UserDataUpdate => "更新数据",
             Roguelike => "自动肉鸽",
+            Mechanist => "机械师培养",
             Reclamation => "生息演算",
         }
     }
@@ -142,6 +145,7 @@ pub enum Status {
     Idle,
     Running,
     Completed,
+    Review,
     Failed,
     Skipped,
     Stopped,
@@ -183,6 +187,7 @@ impl Task {
                             "mining":false,"specialaccess":false,"signinevent":false}),
             UserDataUpdate => json!({"oper_box":true, "depot":true, "interval":"每周"}),
             Roguelike => crate::rogue::params(),
+            Mechanist => crate::mechanist::params(),
             Reclamation => json!({"theme":"RelaunchAnchor", "mode":16}),
         };
         Self {
@@ -217,6 +222,7 @@ impl Task {
         let p = &self.params;
         match self.kind {
             Roguelike => crate::rogue::validate(p)?,
+            Mechanist => crate::mechanist::validate(p)?,
             Reclamation => crate::reclamation::validate(p)?,
             Fight => {
                 ensure!(
@@ -278,11 +284,12 @@ impl Task {
         Ok(())
     }
 
-    // The two compound jobs are expanded by the runner after reading recognition results.
+    // Compound jobs are expanded by the runner after reading recognition results.
     pub fn native_params(&self) -> Value {
         let mut p = self.params.clone();
         match self.kind {
             Roguelike => return crate::rogue::native_params(&self.params),
+            Mechanist => return crate::mechanist::native_params(&self.params),
             Reclamation => return crate::reclamation::native_params(&self.params),
             Fight => {
                 p.as_object_mut().unwrap().remove("custom_stage");
@@ -454,6 +461,7 @@ impl Default for Config {
                 daily,
                 Queue::new("肉鸽", vec![Task::new(Roguelike)]),
                 Queue::new("生息演算", vec![Task::new(Reclamation)]),
+                Queue::new("机械师培养", vec![Task::new(Mechanist)]),
             ],
         }
     }

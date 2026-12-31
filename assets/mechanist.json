@@ -1,0 +1,82 @@
+{
+  "SimpleMAAMechanistCheck": {
+    "algorithm": "JustReturn",
+    "next": [
+      "SimpleMAAMechanistEnter",
+      "SimpleMAAMechanistOverview",
+      "SimpleMAAMechanist@BlackFlow@Roguelike",
+      "SimpleMAAMechanist@BlackFlow@Roguelike@TodoEnter",
+      "SimpleMAAMechanist@BlackFlow@Roguelike@IntegratedStrategies",
+      "SimpleMAAMechanist@BlackFlow@Roguelike@PreSelectTheme",
+      "SimpleMAAMechanist@BlackFlow@Roguelike@SelectTheme",
+      "(SimpleMAAMechanist@BlackFlow@Roguelike@IntegratedStrategies)@QuickSwitch@ToTerminal#next"
+    ]
+  },
+  "SimpleMAAMechanist@BlackFlow@Roguelike@MainThemes": {
+    "algorithm": "JustReturn",
+    "next": ["SimpleMAAMechanistCheck#next"]
+  },
+  "SimpleMAAMechanist@BlackFlow@Roguelike@Begin": {
+    "algorithm": "JustReturn",
+    "next": ["SimpleMAAMechanistEnter"]
+  },
+  "SimpleMAAMechanistEnter": {
+    "algorithm": "OcrDetect",
+    "text": ["特勤干员培训"],
+    "roi": [740, 10, 176, 81],
+    "action": "ClickSelf",
+    "postDelay": 1000,
+    "next": ["SimpleMAAMechanistOverview"]
+  },
+  "SimpleMAAMechanistOverview": {
+    "algorithm": "OcrDetect",
+    "text": ["总览"],
+    "roi": [72, 92, 90, 63],
+    "action": "ClickSelf",
+    "postDelay": 800,
+    "next": ["SimpleMAAMechanistName"]
+  },
+  "SimpleMAAMechanistName": {
+    "algorithm": "OcrDetect",
+    "isAscii": true,
+    "text": ["Mechanist"],
+    "roi": [5, 488, 160, 37],
+    "next": ["SimpleMAAMechanistLevel"]
+  },
+  "SimpleMAAMechanistLevel": {
+    "baseTask": "NumberOcrReplace",
+    "withoutDet": true,
+    "roi": [820, 197, 72, 49],
+    "next": ["SimpleMAAMechanistCap"]
+  },
+  "SimpleMAAMechanistCap": {
+    "baseTask": "NumberOcrReplace",
+    "withoutDet": true,
+    "roi": [909, 243, 38, 25],
+    "text": ["50", "80", "90"],
+    "fullMatch": true,
+    "next": ["SimpleMAAMechanistRank"]
+  },
+  "SimpleMAAMechanistRank": {
+    "baseTask": "NumberOcrReplace",
+    "withoutDet": true,
+    "roi": [945, 570, 18, 19]
+  },
+  "SimpleMAAMechanistReturn": {
+    "algorithm": "OcrDetect",
+    "text": ["干员详情"],
+    "roi": [1105, 28, 126, 55],
+    "action": "ClickRect",
+    "specificRect": [36, 26, 44, 26],
+    "postDelay": 1000,
+    "next": ["SimpleMAAMechanistReady", "SimpleMAAMechanistSaved"]
+  },
+  "SimpleMAAMechanistReady": {
+    "template": "BlackFlow@Roguelike@StartExplore.png",
+    "roi": [958, 530, 322, 189]
+  },
+  "SimpleMAAMechanistSaved": {
+    "template": "BlackFlow@Roguelike@Continue.png",
+    "roi": [995, 565, 198, 104]
+  }
+}

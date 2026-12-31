@@ -263,6 +263,11 @@ mod tests {
                 Kind::Reclamation,
                 json!({"theme":"RelaunchAnchor","mode":16}),
             ),
+            (
+                3,
+                Kind::Mechanist,
+                crate::mechanist::native_params(&crate::mechanist::params()),
+            ),
         ] {
             app.config.active = index;
             let _ = app.view();
@@ -284,6 +289,7 @@ mod tests {
         app.edit(Message::Delete);
         let copy = Dialog::new(Edit::Duplicate, &app.config);
         copy.apply(&mut app.config);
+        let copy_index = app.config.active;
         assert_eq!(app.config.queue().name, "日常 副本");
         assert_eq!(app.config.queue().selected, 9);
         assert!(app.config.queue().deleted.is_none());
@@ -300,12 +306,12 @@ mod tests {
         assert_eq!(app.config.queue().tasks[7].params["plans"][0]["count"], 100);
         assert!(app.config.queue().tasks[1].enabled);
         assert_eq!(app.config.queue().tasks[2].kind, Kind::Spacer);
-        app.config.active = 3;
+        app.config.active = copy_index;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.json");
         crate::config::save(&path, &app.config)?;
         let cfg = Config::load(&path)?;
-        assert_eq!(cfg.active, 3);
+        assert_eq!(cfg.active, copy_index);
         assert_eq!(cfg.queue().selected, 5);
         assert_eq!(cfg.queue().tasks[5].kind, Kind::Spacer);
         assert_eq!(cfg.queue().tasks[7].params["plans"][0]["count"], 999);

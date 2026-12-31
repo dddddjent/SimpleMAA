@@ -1,0 +1,9 @@
+{
+  "MiniGame@MaterialSynthesis@Start": {
+    "postDelay": 7000,
+    "next": [
+      "MiniGame@MaterialSynthesis@Obtain",
+      "MiniGame@MaterialSynthesis@Satisfied"
+    ]
+  }
+}

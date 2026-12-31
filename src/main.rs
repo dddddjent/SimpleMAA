@@ -3,6 +3,7 @@ mod core;
 mod depot;
 mod drag;
 mod log;
+mod mechanist;
 mod options;
 mod queues;
 mod reclamation;
@@ -142,6 +143,7 @@ struct App {
     settings: settings::Panel,
     depot: depot::Panel,
     roster: rogue::Roster,
+    mechanist: Option<mechanist::Overview>,
     items: Arc<Items>,
     queue_dialog: Option<queues::Dialog>,
     logs: VecDeque<Line>,
@@ -175,6 +177,7 @@ impl App {
             settings: settings::Panel::default(),
             depot: depot::Panel::default(),
             roster: rogue::Roster::default(),
+            mechanist: None,
             items: Arc::new(items),
             queue_dialog: None,
             logs: VecDeque::new(),
@@ -273,7 +276,8 @@ impl App {
                 Ok(())
             };
             match task.kind {
-                Kind::Roguelike => self
+                Kind::Mechanist if p["goal"] == "检查" => {}
+                Kind::Roguelike | Kind::Mechanist => self
                     .roster
                     .validate(&task.native_params())
                     .with_context(|| format!("第 {} 行 · 开局干员", i + 1))?,
@@ -321,6 +325,7 @@ impl App {
                 }
                 Notice::Recognized(report) => self.special.result = Some(report),
                 Notice::DepotUpdated => self.reload_inventory(),
+                Notice::Mechanist(info) => self.mechanist = Some(info),
                 Notice::Preview(img) => {
                     let (w, h) = img.dimensions();
                     self.settings.preview =
@@ -359,6 +364,16 @@ impl App {
                     self.push(Level::Good, "连接测试完成")
                 }
                 Ok(Ok(_)) if recognizing => self.push(Level::Good, "公招识别完成，等待手动确认"),
+                Ok(Ok(_))
+                    if self
+                        .config
+                        .queue()
+                        .tasks
+                        .iter()
+                        .any(|t| t.status == Status::Review) =>
+                {
+                    self.push(Level::Warn, "队列停在机械师培养，请在特勤培训中确认进度");
+                }
                 Ok(Ok(0)) => self.push(Level::Good, "任务队列执行完毕"),
                 Ok(Ok(n)) => self.push(Level::Warn, format!("队列结束，有 {n} 项执行失败")),
             }

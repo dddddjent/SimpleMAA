@@ -1,0 +1,31 @@
+{
+  "BlackFlow@Roguelike@LastRewardNext": {
+    "next": [
+      "BlackFlow@Roguelike@LastRewardNext@(BlackFlow@Roguelike@CloseCollection)",
+      "BlackFlow@Roguelike@RolesDefault",
+      "BlackFlow@Roguelike@LastReward-EnterPoint"
+    ]
+  },
+  "BlackFlow@Roguelike@Begin": {
+    "next": [
+      "BlackFlow@Roguelike@ChooseDifficulty",
+      "BlackFlow@Roguelike@StartExplore",
+      "BlackFlow@Roguelike@MapPrepare-FloorEnterZoom",
+      "BlackFlow@Roguelike@NextLevel",
+      "BlackFlow@Roguelike@Stages#next",
+      "BlackFlow@Roguelike@GetDrops#next",
+      "BlackFlow@Roguelike@NextLevel#next",
+      "BlackFlow@Roguelike@RolesDefault",
+      "BlackFlow@Roguelike@MissionFailedFlag2",
+      "BlackFlow@Roguelike@ExitThenAbandon",
+      "BlackFlow@Roguelike@Abandon",
+      "BlackFlow@Roguelike@TodoEnter",
+      "BlackFlow@Roguelike@Continue",
+      "BlackFlow@Roguelike@StartExploreCD",
+      "(BlackFlow@Roguelike@IntegratedStrategies)@QuickSwitch@ToTerminal#next",
+      "BlackFlow@Roguelike@ReturnButtons#next",
+      "BlackFlow@Roguelike@ReturnConfirm",
+      "BlackFlow@Roguelike@StartUpThemes#next"
+    ]
+  }
+}

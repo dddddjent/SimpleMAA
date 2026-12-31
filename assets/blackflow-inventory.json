@@ -1,0 +1,8 @@
+{
+  "BlackFlow@Roguelike@InventoryCleanupReady": {
+    "template": "SimpleMAAInventoryFull.png"
+  },
+  "BlackFlow@Roguelike@InventoryFullFlag": {
+    "template": "SimpleMAAInventoryFull.png"
+  }
+}

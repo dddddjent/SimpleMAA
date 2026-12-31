@@ -138,6 +138,13 @@ fn extra(what: &str, d: &Value) -> Option<Line> {
             ),
         ),
         "StageDrops" => (Good, drops(d)),
+        "ExceededLimit" if d["task"] == "EmployLeaveConfirm" => (
+            Warn,
+            format!(
+                "应急助力 · 已点「确认离开」{} 次，仍检测到按钮",
+                d["exec_times"]
+            ),
+        ),
         "BlackFlowStrategyStarted" => {
             let route = match d["profile"].as_str()? {
                 "ending1" => "一结局「强制重启」",
@@ -259,6 +266,14 @@ fn extra(what: &str, d: &Value) -> Option<Line> {
             Info,
             format!("识别到 {} 名干员", d["own_opers"].as_array()?.len()),
         ),
+        "MaterialSynthesisCraft" => (
+            Info,
+            format!(
+                "准备加工 {} × {}",
+                d["material"].as_str()?,
+                d["count"].as_u64()?
+            ),
+        ),
         "OperProgressDetail" => {
             let name = d["name"].as_str()?;
             let reason = match d["result_detail"].as_str().unwrap_or_default() {
@@ -326,6 +341,9 @@ fn process(id: i32, d: &Value) -> Option<Line> {
                 ),
             ));
         }
+        (20002, "MasterySelectSkill1") => (Info, "已点击一技能，等待专精确认页"),
+        (20002, "MasterySelectSkill2") => (Info, "已点击二技能，等待专精确认页"),
+        (20002, "MasterySelectSkill3") => (Info, "已点击三技能，等待专精确认页"),
         (20002, "RA1-OpenConstruction") => (Info, "RA-1 · 开启建设"),
         (20002, "RA1-DeliverWood") => (Detail, "RA-1 · 交付木材"),
         (20002, "RA1-DeliverStone") => (Detail, "RA-1 · 交付石材"),
@@ -381,6 +399,18 @@ impl Shopping {
     }
 }
 
+pub fn is_mastery_selection(v: &Value) -> bool {
+    v["taskchain"] == "OperProgress"
+        && matches!(
+            v["first"][0].as_str(),
+            Some(
+                "OperProgress@MasterySelectSkill1"
+                    | "OperProgress@MasterySelectSkill2"
+                    | "OperProgress@MasterySelectSkill3"
+            )
+        )
+}
+
 pub fn format_event(id: i32, v: &Value, label: Option<&str>) -> Option<Line> {
     let what = v["what"].as_str().unwrap_or_default();
     let d = &v["details"];
@@ -399,11 +429,21 @@ pub fn format_event(id: i32, v: &Value, label: Option<&str>) -> Option<Line> {
                 (Error, format!("仓库模板加载失败 {}", list(&d["item_ids"])))
             }
             "RecruitError" => (Error, "公招识别失败".into()),
+            "" if is_mastery_selection(v) => (Warn, "未能进入专精确认页".into()),
+            "" if v["subtask"] == "MaterialSynthesisTask" => (Warn, "材料合成任务未完成".into()),
             _ if v["subtask"] == "CreditShoppingTask" => (Warn, "本轮信用购买子任务未完成".into()),
             _ if v["first"][0] == "VisitBegin" => (Warn, "访问好友失败".into()),
             // A ProcessTask probe can fail normally, e.g. when looking for a full clue board.
             _ if v["subtask"] == "ProcessTask" && what.is_empty() => {
                 match v["first"][0].as_str()? {
+                    "InfrastTrainingCompleted2" => (Detail, "未检测到训练完成提示".into()),
+                    "InfrastTrainingMasterybusy" => (Detail, "未检测到训练中提示".into()),
+                    "OperProgress@MasterySelectSkillMaxAlready1"
+                    | "OperProgress@MasterySelectSkillMaxAlready2"
+                    | "OperProgress@MasterySelectSkillMaxAlready3" => {
+                        (Detail, "未检测到技能专精已满标记".into())
+                    }
+                    "MiniGame@MaterialSynthesis@Start" => (Warn, "未能确认加工结果".into()),
                     "ShamareThumbnail" => (Detail, "贸易站未检测到巫恋头像".into()),
                     "DroneAssistTrade" => (Warn, "贸易站未识别到无人机加速入口，本次未加速".into()),
                     "UnlockClues" => (Detail, "未检测到可开启的线索交流".into()),
@@ -450,6 +490,25 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn mastery_click_and_confirmation_are_distinct_from_max_level_probe() {
+        let mut event = json!({"taskchain":"OperProgress","subtask":"ProcessTask",
+            "first":["OperProgress@MasterySelectSkillMaxAlready2"]});
+        assert!(!is_mastery_selection(&event));
+        assert_eq!(format_event(20000, &event, None).unwrap().0, Detail);
+        event["first"] = json!(["OperProgress@MasterySelectSkill2"]);
+        event["details"] = json!({"task":"MasterySelectSkill2"});
+        assert_eq!(
+            format_event(20002, &event, None),
+            Some((Info, "已点击二技能，等待专精确认页".into()))
+        );
+        event["details"] = json!({});
+        assert_eq!(
+            format_event(20000, &event, None),
+            Some((Warn, "未能进入专精确认页".into()))
+        );
+    }
+
+    #[test]
     fn mastery_start_and_completion_are_distinct() {
         let mut data = json!({"name":"陈","result":"Success","result_detail":"PrerequisiteTraining","skill_mastery":[0,0,2]});
         let (level, line) = extra("OperProgressDetail", &data).unwrap();
@@ -459,6 +518,18 @@ mod tests {
         assert_eq!(
             extra("OperProgressDetail", &data).unwrap().1,
             "陈 · 三技能 已达专二"
+        );
+    }
+
+    #[test]
+    fn employ_limit_reports_the_failed_action() {
+        let event = json!({
+            "what": "ExceededLimit",
+            "details": {"task": "EmployLeaveConfirm", "exec_times": 3, "max_times": 3}
+        });
+        assert_eq!(
+            format_event(20003, &event, None),
+            Some((Warn, "应急助力 · 已点「确认离开」3 次，仍检测到按钮".into()))
         );
     }
 

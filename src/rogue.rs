@@ -1,9 +1,12 @@
 mod catalog;
 mod panel;
 mod roster;
+pub(crate) mod settlement;
 
 use anyhow::{Result, ensure};
-use catalog::{THEMES, max_difficulty, modes, roles, squads};
+use catalog::{THEMES, modes};
+pub(crate) use catalog::{max_difficulty, roles, squads};
+pub(crate) use panel::team;
 pub use panel::view;
 pub use roster::Roster;
 use serde_json::{Value, json};
@@ -28,6 +31,12 @@ pub fn params() -> Value {
         "refresh_trader_with_dice": false
     })
 }
+
+pub(crate) const ENDINGS: [(&str, &str); 3] = [
+    ("ending1", "一结局 · 强制重启"),
+    ("ending2", "二结局 · 维度重构"),
+    ("ending3", "三结局 · 纠缠，调和"),
+];
 
 const ANIMALS: [(&str, &str); 4] = [
     ("swaddled_cat", "襁褓猫"),

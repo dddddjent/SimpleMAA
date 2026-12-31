@@ -404,6 +404,7 @@ pub fn view<'a>(task: &'a Task, app: &'a App) -> Ui<'a> {
         Kind::OperProgress => plans(p),
         Kind::DepotMaintain => return app.depot_view(task),
         Kind::Roguelike => crate::rogue::view(p, &app.roster),
+        Kind::Mechanist => crate::mechanist::view(p, &app.roster, app.mechanist),
         Kind::Reclamation => crate::reclamation::view(p),
         Kind::Recruit => recruit(p),
         Kind::Mall => column![

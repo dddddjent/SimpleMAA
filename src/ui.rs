@@ -237,6 +237,8 @@ impl App {
                 crate::reclamation::summary(&task.params)
             } else if task.kind == Kind::Roguelike {
                 crate::rogue::summary(&task.params)
+            } else if task.kind == Kind::Mechanist {
+                crate::mechanist::summary(&task.params)
             } else if task.kind != Kind::Fight {
                 ""
             } else if !is_open(stage, today) {
@@ -260,6 +262,7 @@ impl App {
                 Status::Idle => (summary, MUTED, if selected { HIGHLIGHT } else { PANEL }),
                 Status::Running => ("执行中", BLUE, color!(0x20395d)),
                 Status::Completed => ("已完成", color!(0x8be9ae), color!(0x1d3b35)),
+                Status::Review => ("待确认", color!(0xffc477), color!(0x403426)),
                 Status::Failed => ("失败", color!(0xff9399), color!(0x472932)),
                 Status::Skipped => ("已跳过", MUTED, color!(0x262e38)),
                 Status::Stopped => ("已停止", color!(0xffc477), color!(0x403426)),

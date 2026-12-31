@@ -30,14 +30,13 @@ fn string_field(
     )
 }
 
-fn list<'a>(items: &'static [&'static str], p: &'a Value, key: &'static str) -> Ui<'a> {
-    pick_list(items, p[key].as_str(), move |s| {
-        Message::Param(key, json!(s))
-    })
-    .width(Fill)
-    .padding([6, 8])
-    .text_size(14)
-    .into()
+fn list(items: &'static [&'static str], p: &Value, key: &'static str) -> Ui<'static> {
+    let selected = items.iter().copied().find(|item| p[key] == *item);
+    pick_list(items, selected, move |s| Message::Param(key, json!(s)))
+        .width(Fill)
+        .padding([6, 8])
+        .text_size(14)
+        .into()
 }
 
 fn difficulty(p: &Value, theme: &str) -> Ui<'static> {
@@ -219,9 +218,9 @@ fn lineup<'a>(p: &'a Value, roster: &'a Roster, theme: &str, mode: i32) -> Ui<'a
             "目标路线",
             choices(
                 [
-                    ("ending1", "一结局 · 强制重启"),
-                    ("ending2", "二结局 · 维度重构"),
-                    ("ending3", "三结局 · 纠缠，调和"),
+                    ENDINGS[0],
+                    ENDINGS[1],
+                    ENDINGS[2],
                     ("burn", "直达第三层后重开"),
                     ("burn_with_investment", "投资后直达第三层"),
                     ("investment", "最短路线前往商店"),
@@ -286,11 +285,16 @@ fn lineup<'a>(p: &'a Value, roster: &'a Roster, theme: &str, mode: i32) -> Ui<'a
             }
         }
     }
-    form = form.push(section(if matches!(mode, 4 | 30003) {
+    form.push(team(p, roster, theme, mode)).into()
+}
+
+pub(crate) fn team<'a>(p: &Value, roster: &'a Roster, theme: &str, mode: i32) -> Ui<'a> {
+    let mut form = column![section(if matches!(mode, 4 | 30003) {
         "目标局开局"
     } else {
         "开局配置"
-    }));
+    })]
+    .spacing(9);
     if mode == 4 {
         form = form.push(field(
             "准备分队",

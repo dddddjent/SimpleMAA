@@ -25,6 +25,7 @@ struct Api {
     destroy: unsafe extern "C" fn(Handle),
     option: unsafe extern "C" fn(Handle, i32, Str) -> u8,
     connect: unsafe extern "C" fn(Handle, Str, Str, Str, u8) -> i32,
+    click: unsafe extern "C" fn(Handle, i32, i32, u8) -> i32,
     screencap: unsafe extern "C" fn(Handle, u8) -> i32,
     image: unsafe extern "C" fn(Handle, *mut c_void, u64) -> u64,
     append: unsafe extern "C" fn(Handle, Str, Str) -> i32,
@@ -37,15 +38,54 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 
 fn prepare_overrides(root: &Path) -> Result<()> {
-    let tasks = root.join("resource/tasks");
-    fs::create_dir_all(&tasks)?;
-    for (name, contents) in [
-        ("trade.json", include_str!("../assets/trade.json")),
-        ("assistant.json", include_str!("../assets/assistant.json")),
-        ("blackflow.json", include_str!("../assets/blackflow.json")),
-    ] {
-        let path = tasks.join(name);
+    let resource = root.join("resource");
+    let files: &[(&str, &[u8])] = &[
+        ("tasks/trade.json", include_bytes!("../assets/trade.json")),
+        (
+            "tasks/recruit.json",
+            include_bytes!("../assets/recruit.json"),
+        ),
+        (
+            "tasks/mastery.json",
+            include_bytes!("../assets/mastery.json"),
+        ),
+        (
+            "tasks/material-synthesis.json",
+            include_bytes!("../assets/material-synthesis.json"),
+        ),
+        (
+            "tasks/mechanist.json",
+            include_bytes!("../assets/mechanist.json"),
+        ),
+        (
+            "tasks/assistant.json",
+            include_bytes!("../assets/assistant.json"),
+        ),
+        (
+            "tasks/blackflow.json",
+            include_bytes!("../assets/blackflow.json"),
+        ),
+        (
+            "template/SimpleMAAInventoryFull.png",
+            include_bytes!("../assets/SimpleMAAInventoryFull.png"),
+        ),
+        (
+            "tasks/blackflow-inventory.json",
+            include_bytes!("../assets/blackflow-inventory.json"),
+        ),
+        (
+            "tasks/blackflow-start.json",
+            include_bytes!("../assets/blackflow-start.json"),
+        ),
+        (
+            "tasks/blackflow-employ.json",
+            include_bytes!("../assets/blackflow-employ.json"),
+        ),
+    ];
+    for (name, contents) in files {
+        let path = resource.join(name);
         if !path.try_exists()? {
+            fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, contents)?;
         }
     }
@@ -112,6 +152,7 @@ impl Api {
                 destroy: *lib.get(b"AsstDestroy")?,
                 option: *lib.get(b"AsstSetInstanceOption")?,
                 connect: *lib.get(b"AsstAsyncConnect")?,
+                click: *lib.get(b"AsstAsyncClick")?,
                 screencap: *lib.get(b"AsstAsyncScreencap")?,
                 image: *lib.get(b"AsstGetImage")?,
                 append: *lib.get(b"AsstAppendTask")?,
@@ -210,6 +251,13 @@ impl Core {
         ensure!(call > 0, "无法开始 ADB 连接");
         Ok(())
     }
+    pub fn request_click(&self, x: i32, y: i32) -> Result<()> {
+        ensure!(
+            unsafe { (self.api.click)(self.handle, x, y, 0) } > 0,
+            "MaaCore 未能提交点击"
+        );
+        Ok(())
+    }
     pub fn request_screenshot(&self) -> Result<()> {
         ensure!(
             unsafe { (self.api.screencap)(self.handle, 0) } > 0,
@@ -282,6 +330,75 @@ mod tests {
     }
 
     #[test]
+    fn recruit_only_waits_longer_after_confirming_a_slot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        prepare_overrides(dir.path())?;
+        let path = dir.path().join("resource/tasks/recruit.json");
+        let config: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(config, json!({"RecruitConfirm":{"postDelay":2000}}));
+        fs::write(&path, "{}")?;
+        prepare_overrides(dir.path())?;
+        assert_eq!(fs::read_to_string(path)?, "{}");
+        Ok(())
+    }
+
+    #[test]
+    fn mastery_only_narrows_the_second_skill_click() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        prepare_overrides(dir.path())?;
+        let path = dir.path().join("resource/tasks/mastery.json");
+        let config: Value = serde_json::from_slice(&fs::read(path)?)?;
+        assert_eq!(
+            config,
+            json!({"OperProgress@MasterySelectSkill2":{"rectMove":[36,32,21,21]}})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn synthesis_checks_the_reward_popup_before_the_satisfied_label() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        prepare_overrides(dir.path())?;
+        let path = dir.path().join("resource/tasks/material-synthesis.json");
+        let config: Value = serde_json::from_slice(&fs::read(path)?)?;
+        assert_eq!(
+            config["MiniGame@MaterialSynthesis@Start"]["next"],
+            json!([
+                "MiniGame@MaterialSynthesis@Obtain",
+                "MiniGame@MaterialSynthesis@Satisfied"
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mechanist_inspection_leaves_existing_runs_untouched() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        prepare_overrides(dir.path())?;
+        let path = dir.path().join("resource/tasks/mechanist.json");
+        let tasks: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let entry = tasks["SimpleMAAMechanistCheck"]["next"].as_array().unwrap();
+        for page in [
+            "SimpleMAAMechanist@BlackFlow@Roguelike",
+            "SimpleMAAMechanistEnter",
+            "SimpleMAAMechanistOverview",
+        ] {
+            assert!(entry.contains(&json!(page)));
+        }
+        assert_eq!(
+            tasks["SimpleMAAMechanist@BlackFlow@Roguelike@Begin"]["next"],
+            json!(["SimpleMAAMechanistEnter"])
+        );
+        assert_eq!(
+            tasks["SimpleMAAMechanistReturn"]["next"],
+            json!(["SimpleMAAMechanistReady", "SimpleMAAMechanistSaved"])
+        );
+        assert!(tasks["SimpleMAAMechanistSaved"]["action"].is_null());
+        assert!(tasks["SimpleMAAMechanistReady"]["action"].is_null());
+        Ok(())
+    }
+
+    #[test]
     fn assistant_waits_for_report_only_on_entry() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let tasks = dir.path().join("resource/tasks");
@@ -326,6 +443,58 @@ mod tests {
     }
 
     #[test]
+    fn blackflow_inventory_checks_share_only_the_warning_template() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        prepare_overrides(dir.path())?;
+        let resource = dir.path().join("resource");
+        let config: Value =
+            serde_json::from_slice(&fs::read(resource.join("tasks/blackflow-inventory.json"))?)?;
+        let template = "SimpleMAAInventoryFull.png";
+        assert_eq!(
+            config,
+            json!({
+                "BlackFlow@Roguelike@InventoryCleanupReady": {"template": template},
+                "BlackFlow@Roguelike@InventoryFullFlag": {"template": template}
+            })
+        );
+        let path = resource.join("template").join(template);
+        let image = image::open(&path)?;
+        assert_eq!((image.width(), image.height()), (104, 25));
+        fs::write(&path, b"custom")?;
+        prepare_overrides(dir.path())?;
+        assert_eq!(fs::read(path)?, b"custom");
+        Ok(())
+    }
+
+    #[test]
+    fn blackflow_start_handles_late_collection_before_picking_roles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        prepare_overrides(dir.path())?;
+        let path = dir.path().join("resource/tasks/blackflow-start.json");
+        let config: Value = serde_json::from_slice(&fs::read(path)?)?;
+        let roles = "BlackFlow@Roguelike@RolesDefault";
+        assert_eq!(
+            config["BlackFlow@Roguelike@LastRewardNext"]["next"],
+            json!([
+                "BlackFlow@Roguelike@LastRewardNext@(BlackFlow@Roguelike@CloseCollection)",
+                roles,
+                "BlackFlow@Roguelike@LastReward-EnterPoint"
+            ])
+        );
+
+        let begin = config["BlackFlow@Roguelike@Begin"]["next"]
+            .as_array()
+            .unwrap();
+        let exit = begin
+            .iter()
+            .position(|task| task == "BlackFlow@Roguelike@ExitThenAbandon")
+            .unwrap();
+        assert!(begin[..exit].contains(&json!(roles)));
+        assert!(begin[..exit].contains(&json!("BlackFlow@Roguelike@MissionFailedFlag2")));
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "loads the official runtime and prewarms GPU models without connecting"]
     fn offline_queue() -> Result<()> {
         let core = Core::new(0)?;
@@ -343,6 +512,7 @@ mod tests {
                     }
                 }
                 UserDataUpdate => core.append("OperBox", &json!({}))?,
+                Mechanist => core.append("Roguelike", &task.native_params())?,
                 OperProgress => core.append(
                     "OperProgress",
                     &json!({"plans":[{"name":"芬","skill_level":2},{"name":"陈","skill_mastery":[0,0,3]},
@@ -354,6 +524,36 @@ mod tests {
         for p in crate::rogue::presets() {
             core.append("Roguelike", &crate::rogue::native_params(&p))
                 .with_context(|| format!("肉鸽 {} 模式 {}", p["theme"], p["mode"]))?;
+        }
+        for name in [
+            "SimpleMAAMechanistCheck",
+            "SimpleMAAMechanistEnter",
+            "SimpleMAAMechanistReturn",
+        ] {
+            core.append("Custom", &json!({"task_names":[name]}))?;
+        }
+        let mut training = crate::mechanist::params();
+        core.append(
+            "Roguelike",
+            &crate::mechanist::reset_params(&training).unwrap(),
+        )?;
+        training["opener"] = json!("机械师");
+        for squad in crate::rogue::squads("BlackFlow") {
+            training["squad"] = json!(squad);
+            core.append("Roguelike", &crate::mechanist::native_params(&training))
+                .with_context(|| format!("机械师带队 · {squad}"))?;
+        }
+        for goal in [
+            "一技专三",
+            "二技专三",
+            "三技专三",
+            "模组 1 级",
+            "模组 2 级",
+            "模组 3 级",
+        ] {
+            let mut p = crate::mechanist::params();
+            p["goal"] = json!(goal);
+            core.append("Roguelike", &crate::mechanist::native_params(&p))?;
         }
         for mode in [16, 32, 48, 0, 1] {
             let p = crate::reclamation::preset(mode);
